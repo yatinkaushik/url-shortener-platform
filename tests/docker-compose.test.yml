@@ -1,0 +1,78 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: test_db
+      POSTGRES_USER: test_user
+      POSTGRES_PASSWORD: test_pass
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U test_user -d test_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - test_net
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - test_net
+
+  backend:
+    image: url-shortener-backend
+    environment:
+      DATABASE_URL: postgresql://test_user:test_pass@postgres:5432/test_db
+      REDIS_URL: redis://redis:6379/0
+      SHORT_BASE_URL: http://localhost:18080
+      CORS_ORIGINS: http://localhost:18080,http://127.0.0.1:18080
+      APP_ENV: testing
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - test_net
+
+  frontend:
+    image: url-shortener-frontend
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - test_net
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:18080:80"
+    volumes:
+      - "../nginx/nginx.conf:/etc/nginx/nginx.conf:ro"
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - test_net
+
+networks:
+  test_net:
+    driver: bridge
