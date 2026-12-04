@@ -24,13 +24,17 @@ services:
       - test_net
 
   backend:
-    image: url-shortener-backend
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: test
     environment:
       DATABASE_URL: postgresql://test_user:test_pass@postgres:5432/test_db
       REDIS_URL: redis://redis:6379/0
       SHORT_BASE_URL: http://localhost:18080
       CORS_ORIGINS: http://localhost:18080,http://127.0.0.1:18080
       APP_ENV: testing
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     depends_on:
       postgres:
         condition: service_healthy

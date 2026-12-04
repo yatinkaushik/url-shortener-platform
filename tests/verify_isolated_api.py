@@ -76,7 +76,7 @@ def main():
     assert s == 302, s
     subprocess.check_call([
         "docker", "exec", pg_c, "psql", "-U", "test_user", "-d", "test_db",
-        "-c", f"UPDATE urls SET expires_at = NOW() - INTERVAL '1 minute' WHERE short_code = '{exp_code}';",
+        "-c", f"UPDATE urls SET created_at = NOW() - INTERVAL '2 minutes', expires_at = NOW() - INTERVAL '1 minute' WHERE short_code = '{exp_code}';",
     ], stdout=subprocess.DEVNULL)
     subprocess.check_call(["docker", "exec", redis_c, "redis-cli", "DEL", f"url:{exp_code}"], stdout=subprocess.DEVNULL)
     s, h, b = request("GET", f"/{exp_code}")

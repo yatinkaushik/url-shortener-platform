@@ -1,11 +1,16 @@
 import logging
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1.endpoints import router
+from app.api.health import router as health_router
+from app.api.redirect import router as redirect_router
+from app.api.v1.urls import router as urls_v1_router
 from app.core.config import settings
-from app.core.database import db_pool, initialize_database, redis_client
+from app.core.exceptions import register_exception_handlers
+from app.db.connection import close_resources, open_db_pool
+from app.db.migrate import run_migrations
 
 logging.basicConfig(
     level=logging.INFO,
@@ -15,38 +20,47 @@ logger = logging.getLogger("url_shortener")
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Opening database connection pool...")
+async def lifespan(_app: FastAPI):
+    logger.info("Starting %s (env=%s)...", settings.APP_NAME, settings.APP_ENV)
     try:
-        db_pool.open(wait=True, timeout=10.0)
-        initialize_database()
+        if settings.RUN_MIGRATIONS_ON_STARTUP:
+            run_migrations()
+        open_db_pool()
         yield
     except Exception as exc:
-        logger.error("Application startup failed during database initialization: %s", type(exc).__name__)
+        logger.error("Application startup failed: %s", type(exc).__name__)
         raise
     finally:
-        logger.info("Closing database connection pool and Redis client...")
-        db_pool.close()
-        try:
-            redis_client.close()
-        except Exception as exc:
-            logger.warning("Error closing Redis client: %s", type(exc).__name__)
+        logger.info("Shutting down database and Redis resources...")
+        close_resources()
 
 
-app = FastAPI(
-    title="URL Shortener API",
-    description="A scalable, production-grade URL shortening service.",
-    version="1.0.0",
-    lifespan=lifespan,
-)
+def create_app() -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    application = FastAPI(
+        title=settings.APP_NAME,
+        description="A scalable, production-grade URL shortening service.",
+        version=settings.APP_VERSION,
+        lifespan=lifespan,
+        docs_url=None if settings.is_production else "/docs",
+        redoc_url=None if settings.is_production else "/redoc",
+        openapi_url=None if settings.is_production else "/openapi.json",
+    )
 
-# Restrict CORS to configured origins (no unrestricted wildcard)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    register_exception_handlers(application)
 
-app.include_router(router)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    application.include_router(health_router)
+    application.include_router(urls_v1_router)
+    application.include_router(redirect_router)
+    return application
+
+
+app = create_app()

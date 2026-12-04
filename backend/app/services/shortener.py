@@ -1,26 +1,33 @@
 import logging
 import secrets
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
 from psycopg.errors import UniqueViolation
 
 from app.core.config import settings
-from app.core.database import get_db_connection
+from app.core.exceptions import ShortCodeGenerationError, ShortLinkNotFoundError
+from app.core.logging import sanitize_url_for_log
+from app.db import url_repository
 from app.schemas.url import ShortenResponse
-from app.services.cache import set_cached_url
+from app.services import cache as cache_service
 
 logger = logging.getLogger("url_shortener")
 
 BASE62_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
-def generate_short_code(length: int = 7) -> str:
+def generate_short_code(length: int = settings.SHORT_CODE_LENGTH) -> str:
+    """Generate a cryptographically random Base62 short code."""
     return "".join(secrets.choice(BASE62_ALPHABET) for _ in range(length))
 
 
-def create_short_url(original_url: str, expires_in_minutes: Optional[int]) -> Optional[ShortenResponse]:
-    expires_at = None
+def create_short_url(
+    original_url: str,
+    expires_in_minutes: Optional[int],
+) -> ShortenResponse:
+    """Create and cache a unique short URL, retrying on rare Base62 collisions."""
+    expires_at: Optional[datetime] = None
     cache_ttl = settings.DEFAULT_CACHE_TTL_SECONDS
 
     if expires_in_minutes is not None:
@@ -28,66 +35,59 @@ def create_short_url(original_url: str, expires_in_minutes: Optional[int]) -> Op
         expires_at = now_utc + timedelta(minutes=expires_in_minutes)
         cache_ttl = min(expires_in_minutes * 60, settings.DEFAULT_CACHE_TTL_SECONDS)
 
-    for attempt in range(5):
+    for _ in range(settings.MAX_SHORT_CODE_RETRIES):
         short_code = generate_short_code()
         try:
-            with get_db_connection() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        INSERT INTO urls (short_code, original_url, expires_at)
-                        VALUES (%s, %s, %s)
-                        RETURNING created_at;
-                        """,
-                        (short_code, original_url, expires_at),
-                    )
-                    created_at = cursor.fetchone()[0]
-                    connection.commit()
-
-            set_cached_url(short_code, original_url, cache_ttl)
-            logger.info(f"Created short URL {short_code} -> {original_url}")
-
-            base_url = settings.SHORT_BASE_URL.rstrip("/")
+            created_at = url_repository.insert_short_url(
+                short_code=short_code,
+                original_url=original_url,
+                expires_at=expires_at,
+            )
+            cache_service.set_cached_url(short_code, original_url, cache_ttl)
+            logger.info(
+                "Created short URL %s -> %s",
+                short_code,
+                sanitize_url_for_log(original_url),
+            )
             return ShortenResponse(
                 short_code=short_code,
-                short_url=f"{base_url}/{short_code}",
+                short_url=f"{settings.SHORT_BASE_URL}/{short_code}",
                 original_url=original_url,
                 created_at=created_at,
                 expires_at=expires_at,
             )
         except UniqueViolation:
-            logger.warning(f"Collision on code {short_code}. Retrying...")
+            logger.warning("Short code collision on %s. Retrying...", short_code)
             continue
 
-    return None
+    raise ShortCodeGenerationError()
 
 
-def resolve_short_url(short_code: str) -> Tuple[Optional[str], Optional[int]]:
-    with get_db_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT original_url, expires_at
-                FROM urls
-                WHERE short_code = %s;
-                """,
-                (short_code,),
-            )
-            row = cursor.fetchone()
+def resolve_short_url(short_code: str) -> Tuple[str, bool]:
+    """
+    Resolve a short code to its destination URL via Redis cache-aside + PostgreSQL.
+    Returns (original_url, cache_hit). Raises ShortLinkNotFoundError if missing or expired.
+    """
+    cached_url = cache_service.get_cached_url(short_code)
+    if cached_url:
+        logger.info("CACHE HIT: %s -> %s", short_code, sanitize_url_for_log(cached_url))
+        return cached_url, True
 
+    logger.info("CACHE MISS: %s. Querying PostgreSQL...", short_code)
+    row = url_repository.get_url_by_short_code(short_code)
     if not row:
-        return None, None
+        raise ShortLinkNotFoundError()
 
     original_url, expires_at = row
-
     if expires_at is not None:
         now_utc = datetime.now(timezone.utc)
         if now_utc >= expires_at:
-            logger.info(f"Short code {short_code} has expired.")
-            return None, None
+            logger.info("Short code %s has expired.", short_code)
+            raise ShortLinkNotFoundError()
         remaining_seconds = int((expires_at - now_utc).total_seconds())
         cache_ttl = max(1, min(remaining_seconds, settings.DEFAULT_CACHE_TTL_SECONDS))
     else:
         cache_ttl = settings.DEFAULT_CACHE_TTL_SECONDS
 
-    return original_url, cache_ttl
+    cache_service.set_cached_url(short_code, original_url, cache_ttl)
+    return original_url, False

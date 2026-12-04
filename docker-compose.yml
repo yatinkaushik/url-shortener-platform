@@ -40,6 +40,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      target: runtime
     container_name: url-shortener-backend
     restart: unless-stopped
     env_file:

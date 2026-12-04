@@ -1,0 +1,164 @@
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlparse, urlunparse
+import uuid
+
+import psycopg
+import pytest
+
+from app.core.config import settings
+from app.core.exceptions import MigrationError
+from app.db.migrate import (
+    DEFAULT_MIGRATIONS_DIR,
+    are_migrations_current,
+    get_migration_status,
+    run_migrations,
+)
+
+
+def _admin_and_db_dsn(db_name: str) -> tuple[str, str]:
+    parsed = urlparse(settings.database_conninfo)
+    admin_dsn = urlunparse(parsed._replace(path="/postgres"))
+    target_dsn = urlunparse(parsed._replace(path=f"/{db_name}"))
+    return admin_dsn, target_dsn
+
+
+@contextmanager
+def ephemeral_database(prefix: str):
+    db_name = f"{prefix}_{uuid.uuid4().hex[:8]}"
+    admin_dsn, target_dsn = _admin_and_db_dsn(db_name)
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{db_name}";')
+    try:
+        yield target_dsn
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid();",
+                (db_name,),
+            )
+            conn.execute(f'DROP DATABASE IF EXISTS "{db_name}";')
+
+
+@pytest.mark.integration
+def test_migration_fresh_database_and_idempotency():
+    with ephemeral_database("mig_fresh") as dsn:
+        applied_first = run_migrations(conninfo=dsn)
+        assert applied_first == ["0001", "0002"]
+
+        status = get_migration_status(conninfo=dsn)
+        assert status["applied"] == ["0001", "0002"]
+        assert status["pending"] == []
+        assert status["is_up_to_date"] is True
+
+        # Repeated execution is a no-op
+        applied_second = run_migrations(conninfo=dsn)
+        assert applied_second == []
+
+        with psycopg.connect(dsn) as conn:
+            assert are_migrations_current(conn) is True
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT indexname FROM pg_indexes WHERE tablename = 'urls';"
+                ).fetchall()
+            }
+            assert "urls_short_code_key" in indexes
+            assert "idx_urls_expires_at_active" in indexes
+            assert "idx_urls_short_code" not in indexes
+
+
+@pytest.mark.integration
+def test_migration_adopts_existing_schema_preserving_data():
+    with ephemeral_database("mig_existing") as dsn:
+        # Set up pre-migration schema and data
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                """
+                CREATE TABLE urls (
+                    id BIGSERIAL PRIMARY KEY,
+                    short_code VARCHAR(10) NOT NULL UNIQUE,
+                    original_url TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    expires_at TIMESTAMPTZ
+                );
+                CREATE INDEX idx_urls_short_code ON urls (short_code);
+                INSERT INTO urls (short_code, original_url, created_at, expires_at)
+                VALUES
+                    ('AbCd123', 'https://example.com/1', NOW() - INTERVAL '1 hour', NULL),
+                    ('XyZ9876', 'https://example.com/2', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 hour');
+                """
+            )
+
+        applied = run_migrations(conninfo=dsn)
+        assert applied == ["0001", "0002"]
+
+        with psycopg.connect(dsn) as conn:
+            rows = conn.execute(
+                "SELECT id, short_code, original_url FROM urls ORDER BY id;"
+            ).fetchall()
+            assert rows == [
+                (1, "AbCd123", "https://example.com/1"),
+                (2, "XyZ9876", "https://example.com/2"),
+            ]
+            seq_val = conn.execute("SELECT last_value FROM urls_id_seq;").fetchone()[0]
+            assert seq_val == 2
+
+            constraints = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT conname FROM pg_constraint WHERE conrelid = 'public.urls'::regclass;"
+                ).fetchall()
+            }
+            assert {
+                "urls_pkey",
+                "urls_short_code_key",
+                "chk_urls_short_code_format",
+                "chk_urls_expires_after_created",
+                "chk_urls_original_url_nonempty",
+            }.issubset(constraints)
+
+
+@pytest.mark.integration
+def test_migration_refuses_incompatible_existing_schema():
+    with ephemeral_database("mig_incompat") as dsn:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE urls (id INT PRIMARY KEY, short_code TEXT);")
+
+        with pytest.raises(MigrationError, match="refusing to stamp"):
+            run_migrations(conninfo=dsn)
+
+
+@pytest.mark.integration
+def test_migration_rollback_and_checksum_drift(tmp_path: Path):
+    for f in DEFAULT_MIGRATIONS_DIR.glob("*.sql"):
+        (tmp_path / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Add a failing 0003 migration that creates a table before failing
+    (tmp_path / "0003_broken.sql").write_text(
+        "CREATE TABLE partial_should_rollback (id INT);\nINVALID SQL STATEMENT;\n",
+        encoding="utf-8",
+    )
+
+    with ephemeral_database("mig_fail") as dsn:
+        # Apply 0001 and 0002 first using real dir
+        run_migrations(conninfo=dsn, migrations_dir=DEFAULT_MIGRATIONS_DIR)
+
+        with pytest.raises(MigrationError):
+            run_migrations(conninfo=dsn, migrations_dir=tmp_path)
+
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT to_regclass('public.partial_should_rollback');").fetchone()[0] is None
+            versions = [
+                r[0]
+                for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version;").fetchall()
+            ]
+            assert versions == ["0001", "0002"]
+
+        # Checksum drift detection
+        (tmp_path / "0003_broken.sql").unlink()
+        (tmp_path / "0002_optimize_indexes_and_constraints.sql").write_text(
+            "-- tampered\n", encoding="utf-8"
+        )
+        with pytest.raises(MigrationError, match="Checksum mismatch"):
+            run_migrations(conninfo=dsn, migrations_dir=tmp_path)

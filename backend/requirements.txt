@@ -1,8 +1,8 @@
-fastapi
-uvicorn[standard]
-psycopg[binary]
-psycopg-pool
-redis
-pydantic-settings
-pytest
-httpx
+# Pinned production runtime dependencies (verified against python:3.14-slim image)
+fastapi==0.165.1
+uvicorn[standard]==0.55.0
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+redis==8.2.0
+pydantic==2.14.4
+pydantic-settings==2.16.4

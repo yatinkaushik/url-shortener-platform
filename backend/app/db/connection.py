@@ -1,0 +1,51 @@
+import logging
+from contextlib import contextmanager
+from typing import Generator
+
+import psycopg
+from psycopg_pool import ConnectionPool
+import redis
+
+from app.core.config import settings
+
+logger = logging.getLogger("url_shortener")
+
+db_pool = ConnectionPool(
+    conninfo=settings.database_conninfo,
+    min_size=settings.DB_POOL_MIN_SIZE,
+    max_size=settings.DB_POOL_MAX_SIZE,
+    open=False,
+    timeout=settings.DB_POOL_TIMEOUT_SECONDS,
+    kwargs={"connect_timeout": settings.DB_CONNECT_TIMEOUT_SECONDS},
+)
+
+redis_client = redis.Redis.from_url(
+    settings.REDIS_URL,
+    decode_responses=True,
+    socket_connect_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+    socket_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+)
+
+
+def open_db_pool() -> None:
+    """Open the PostgreSQL connection pool and verify initial connectivity."""
+    db_pool.open(wait=True, timeout=settings.DB_POOL_TIMEOUT_SECONDS)
+
+
+def close_resources() -> None:
+    """Close PostgreSQL and Redis pools cleanly during shutdown or failed startup."""
+    try:
+        db_pool.close()
+    except Exception as exc:
+        logger.warning("Error closing database pool: %s", type(exc).__name__)
+    try:
+        redis_client.close()
+    except Exception as exc:
+        logger.warning("Error closing Redis client: %s", type(exc).__name__)
+
+
+@contextmanager
+def get_db_connection() -> Generator[psycopg.Connection, None, None]:
+    """Acquire and release a PostgreSQL connection from the pool safely."""
+    with db_pool.connection() as connection:
+        yield connection

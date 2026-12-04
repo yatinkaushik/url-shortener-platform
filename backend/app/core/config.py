@@ -1,50 +1,108 @@
-from typing import List, Optional
-from urllib.parse import quote
+from typing import List, Literal, Optional
+from urllib.parse import quote, urlparse
+
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    """Validated application configuration loaded from environment variables."""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
-    DATABASE_URL: Optional[str] = None
+    APP_NAME: str = "URL Shortener API"
+    APP_VERSION: str = "1.0.0"
+    APP_ENV: Literal["development", "testing", "production"] = "development"
+
+    DATABASE_URL: Optional[str] = Field(default=None, repr=False)
     POSTGRES_HOST: str = "postgres"
-    POSTGRES_PORT: int = 5432
+    POSTGRES_PORT: int = Field(default=5432, ge=1, le=65535)
     POSTGRES_DB: Optional[str] = None
     POSTGRES_USER: Optional[str] = None
-    POSTGRES_PASSWORD: Optional[str] = None
+    POSTGRES_PASSWORD: Optional[str] = Field(default=None, repr=False)
 
-    REDIS_URL: str
+    DB_POOL_MIN_SIZE: int = Field(default=4, ge=1, le=100)
+    DB_POOL_MAX_SIZE: int = Field(default=20, ge=1, le=200)
+    DB_POOL_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0.0, le=120.0)
+    DB_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, ge=1, le=60)
+
+    REDIS_URL: str = Field(..., repr=False)
+    REDIS_SOCKET_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0.0, le=30.0)
+
     SHORT_BASE_URL: str = "http://localhost:8081"
     CORS_ORIGINS: str = (
         "http://localhost:8081,http://127.0.0.1:8081,"
         "http://localhost:5173,http://127.0.0.1:5173"
     )
-    APP_ENV: str = "development"
-    DEFAULT_CACHE_TTL_SECONDS: int = 7 * 24 * 60 * 60  # 7 days
+
+    DEFAULT_CACHE_TTL_SECONDS: int = Field(default=7 * 24 * 60 * 60, ge=60)
+    SHORT_CODE_LENGTH: int = Field(default=7, ge=4, le=10)
+    MAX_SHORT_CODE_RETRIES: int = Field(default=5, ge=1, le=20)
+    MAX_EXPIRATION_MINUTES: int = Field(default=525_600, ge=1, le=5_256_000)
+    RUN_MIGRATIONS_ON_STARTUP: bool = True
+
+    @field_validator("SHORT_BASE_URL")
+    @classmethod
+    def validate_short_base_url(cls, value: str) -> str:
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("SHORT_BASE_URL must be a valid HTTP or HTTPS URL.")
+        return value.strip().rstrip("/")
+
+    @field_validator("REDIS_URL")
+    @classmethod
+    def validate_redis_url(cls, value: str) -> str:
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"redis", "rediss"} or not parsed.netloc:
+            raise ValueError("REDIS_URL must use redis:// or rediss:// scheme with a host.")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def validate_cross_fields(self) -> "Settings":
+        if self.DB_POOL_MIN_SIZE > self.DB_POOL_MAX_SIZE:
+            raise ValueError("DB_POOL_MIN_SIZE cannot exceed DB_POOL_MAX_SIZE.")
+        has_dsn = bool(self.DATABASE_URL and self.DATABASE_URL.strip())
+        has_parts = bool(
+            self.POSTGRES_USER and self.POSTGRES_PASSWORD is not None and self.POSTGRES_DB
+        )
+        if not has_dsn and not has_parts:
+            raise ValueError(
+                "Database configuration missing: set DATABASE_URL or POSTGRES_USER/POSTGRES_PASSWORD/POSTGRES_DB."
+            )
+        if has_dsn:
+            parsed_db = urlparse(self.DATABASE_URL.strip())
+            if parsed_db.scheme not in {"postgresql", "postgres"} or not parsed_db.hostname:
+                raise ValueError("DATABASE_URL must be a valid postgresql:// URI.")
+        return self
 
     @property
     def cors_origins_list(self) -> List[str]:
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
     @property
+    def is_production(self) -> bool:
+        return self.APP_ENV == "production"
+
+    @property
     def database_conninfo(self) -> str:
-        if self.DATABASE_URL:
-            return self.DATABASE_URL
-        if self.POSTGRES_USER and self.POSTGRES_PASSWORD is not None and self.POSTGRES_DB:
-            encoded_user = quote(self.POSTGRES_USER, safe="")
-            encoded_pw = quote(self.POSTGRES_PASSWORD, safe="")
-            encoded_db = quote(self.POSTGRES_DB, safe="")
-            return (
-                f"postgresql://{encoded_user}:{encoded_pw}"
-                f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{encoded_db}"
-            )
-        raise ValueError(
-            "Database configuration missing: set DATABASE_URL or POSTGRES_USER/POSTGRES_PASSWORD/POSTGRES_DB."
+        if self.DATABASE_URL and self.DATABASE_URL.strip():
+            return self.DATABASE_URL.strip()
+        encoded_user = quote(self.POSTGRES_USER or "", safe="")
+        encoded_pw = quote(self.POSTGRES_PASSWORD or "", safe="")
+        encoded_db = quote(self.POSTGRES_DB or "", safe="")
+        return (
+            f"postgresql://{encoded_user}:{encoded_pw}"
+            f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{encoded_db}"
         )
 
 
-settings = Settings()
+def get_settings() -> Settings:
+    """Construct and validate settings from environment."""
+    return Settings()
+
+
+settings = get_settings()
