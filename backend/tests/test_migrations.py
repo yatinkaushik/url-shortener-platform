@@ -47,10 +47,10 @@ def ephemeral_database(prefix: str):
 def test_migration_fresh_database_and_idempotency():
     with ephemeral_database("mig_fresh") as dsn:
         applied_first = run_migrations(conninfo=dsn)
-        assert applied_first == ["0001", "0002"]
+        assert applied_first == ["0001", "0002", "0003"]
 
         status = get_migration_status(conninfo=dsn)
-        assert status["applied"] == ["0001", "0002"]
+        assert status["applied"] == ["0001", "0002", "0003"]
         assert status["pending"] == []
         assert status["is_up_to_date"] is True
 
@@ -94,7 +94,7 @@ def test_migration_adopts_existing_schema_preserving_data():
             )
 
         applied = run_migrations(conninfo=dsn)
-        assert applied == ["0001", "0002"]
+        assert applied == ["0001", "0002", "0003"]
 
         with psycopg.connect(dsn) as conn:
             rows = conn.execute(
@@ -137,14 +137,14 @@ def test_migration_rollback_and_checksum_drift(tmp_path: Path):
     for f in DEFAULT_MIGRATIONS_DIR.glob("*.sql"):
         (tmp_path / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
 
-    # Add a failing 0003 migration that creates a table before failing
-    (tmp_path / "0003_broken.sql").write_text(
+    # Add a failing 0004 migration that creates a table before failing
+    (tmp_path / "0004_broken.sql").write_text(
         "CREATE TABLE partial_should_rollback (id INT);\nINVALID SQL STATEMENT;\n",
         encoding="utf-8",
     )
 
     with ephemeral_database("mig_fail") as dsn:
-        # Apply 0001 and 0002 first using real dir
+        # Apply 0001..0003 first using real dir
         run_migrations(conninfo=dsn, migrations_dir=DEFAULT_MIGRATIONS_DIR)
 
         with pytest.raises(MigrationError):
@@ -156,10 +156,10 @@ def test_migration_rollback_and_checksum_drift(tmp_path: Path):
                 r[0]
                 for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version;").fetchall()
             ]
-            assert versions == ["0001", "0002"]
+            assert versions == ["0001", "0002", "0003"]
 
         # Checksum drift detection
-        (tmp_path / "0003_broken.sql").unlink()
+        (tmp_path / "0004_broken.sql").unlink()
         (tmp_path / "0002_optimize_indexes_and_constraints.sql").write_text(
             "-- tampered\n", encoding="utf-8"
         )
@@ -188,6 +188,63 @@ def test_migration_provisions_least_privilege_runtime_role():
                     "INSERT INTO urls (short_code, original_url) VALUES ('RoleTst', 'https://example.com/');"
                 )
                 rt_conn.commit()
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+            admin_conn.execute(f'DROP ROLE IF EXISTS "{role_name}";')
+
+
+@pytest.mark.integration
+def test_migration_0003_upgrades_from_0002_preserving_data_and_least_privilege(tmp_path: Path):
+    for f in DEFAULT_MIGRATIONS_DIR.glob("000[12]_*.sql"):
+        (tmp_path / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+
+    role_name = f"rt_p4_{uuid.uuid4().hex[:8]}"
+    admin_dsn, _ = _admin_and_db_dsn("postgres")
+    try:
+        with ephemeral_database("mig_0003") as dsn:
+            db_name = urlparse(dsn).path.lstrip("/")
+            assert run_migrations(conninfo=dsn, migrations_dir=tmp_path) == ["0001", "0002"]
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO urls (short_code, original_url) VALUES ('Legacy1', 'https://example.com/legacy');"
+                )
+                ensure_runtime_role_privileges(conn, role_name, "test_pw_123!", db_name)
+
+            # Now apply 0003 on top of 0001..0002
+            assert run_migrations(conninfo=dsn, migrations_dir=DEFAULT_MIGRATIONS_DIR) == ["0003"]
+
+            with psycopg.connect(dsn) as conn:
+                max_len = conn.execute(
+                    """
+                    SELECT character_maximum_length
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'urls' AND column_name = 'short_code';
+                    """
+                ).fetchone()[0]
+                assert max_len == 32
+                rows = conn.execute("SELECT id, short_code, original_url FROM urls ORDER BY id;").fetchall()
+                assert rows == [(1, "Legacy1", "https://example.com/legacy")]
+
+            rt_dsn = urlunparse(
+                urlparse(dsn)._replace(
+                    netloc=f"{role_name}:test_pw_123!@{urlparse(dsn).hostname}:{urlparse(dsn).port or 5432}"
+                )
+            )
+            with psycopg.connect(rt_dsn) as rt_conn:
+                assert are_migrations_current(rt_conn) is True
+                rt_conn.execute(
+                    "INSERT INTO urls (short_code, original_url) VALUES ('my-custom_alias-0123456789abcdef', 'https://example.com/custom');"
+                )
+                rt_conn.commit()
+                can_update = rt_conn.execute(
+                    "SELECT has_table_privilege(%s, 'public.urls', 'UPDATE');", (role_name,)
+                ).fetchone()[0]
+                can_delete = rt_conn.execute(
+                    "SELECT has_table_privilege(%s, 'public.urls', 'DELETE');", (role_name,)
+                ).fetchone()[0]
+                assert can_update is False
+                assert can_delete is False
     finally:
         with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
             admin_conn.execute(f'DROP ROLE IF EXISTS "{role_name}";')

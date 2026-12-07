@@ -2,6 +2,7 @@
 
 import os
 import re
+import uuid
 from playwright.sync_api import sync_playwright
 
 PRIMARY_URL = os.environ.get("PRIMARY_GATEWAY_URL", "http://localhost:8081")
@@ -26,7 +27,7 @@ def verify_primary_readonly(browser):
     assert heading == "URL Shortener", heading
 
     first_opt = page.locator("#expiry option").first.inner_text()
-    assert first_opt == "Never", first_opt
+    assert first_opt == "Never expires", first_opt
 
     layout = page.evaluate("""() => {
         const bodyBg = getComputedStyle(document.body).backgroundColor;
@@ -102,11 +103,86 @@ def verify_isolated_e2e(browser):
     clip_val = page.evaluate("() => navigator.clipboard.readText()")
     assert copied_btn_text == "Copied" and clip_val == short_url, (copied_btn_text, clip_val)
 
-    visit_href = page.locator("a.action-btn").get_attribute("href")
+    visit_href = page.locator(".result-card a.action-btn").first.get_attribute("href")
     assert visit_href == short_url, visit_href
     redirect_resp = ctx.request.get(visit_href, max_redirects=0)
     assert redirect_resp.status == 302, redirect_resp.status
     assert redirect_resp.headers.get("location") == "https://example.com/playwright-e2e-test", redirect_resp.headers
+
+    # Phase 4: Verify client-side QR code image renders & PNG/SVG downloads exist
+    page.wait_for_selector("img.qr-image")
+    qr_info = page.evaluate("""() => {
+        const img = document.querySelector('img.qr-image');
+        return {
+            srcPrefix: img ? img.src.slice(0, 22) : '',
+            complete: img ? img.complete : false,
+            w: img ? img.naturalWidth : 0,
+            h: img ? img.naturalHeight : 0,
+        };
+    }""")
+    assert qr_info["complete"] and qr_info["w"] >= 180 and qr_info["w"] == qr_info["h"], qr_info
+    assert qr_info["srcPrefix"] == "data:image/png;base64,", qr_info
+    png_dl = page.locator("a:has-text('Download PNG')").get_attribute("download")
+    assert png_dl and png_dl.endswith("-qr.png"), png_dl
+
+    # Phase 4: Custom alias + custom expiration minutes
+    custom_alias = f"e2e-{uuid.uuid4().hex[:6]}"
+    page.fill("#url", "https://example.com/custom-e2e")
+    page.fill("#custom-alias", custom_alias)
+    page.select_option("#expiry", "custom")
+    page.fill("#custom-expiry-minutes", "90")
+    with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as custom_resp_info:
+        page.click("button.submit-btn")
+    assert custom_resp_info.value.status == 201
+    custom_short_url = page.locator(".result-url").inner_text().strip()
+    assert custom_short_url == f"{ISOLATED_URL}/{custom_alias}", custom_short_url
+    custom_redir = ctx.request.get(custom_short_url, max_redirects=0)
+    assert custom_redir.status == 302 and custom_redir.headers.get("location") == "https://example.com/custom-e2e"
+
+    # Phase 4: Duplicate alias conflict banner (409)
+    assert not console_errs and not page_errs, (console_errs, page_errs)
+    page.fill("#url", "https://example.com/conflict-e2e")
+    page.fill("#custom-alias", custom_alias)
+    with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as conflict_resp_info:
+        page.click("button.submit-btn")
+    assert conflict_resp_info.value.status == 409
+    err_banner = page.locator(".error-banner").inner_text().lower()
+    assert "already in use" in err_banner, err_banner
+    console_errs = [c for c in console_errs if "409 (Conflict)" not in c]
+
+    # Phase 4: Client-side reserved alias rejection
+    page.fill("#url", "https://example.com/reserved-e2e")
+    page.fill("#custom-alias", "admin")
+    page.click("button.submit-btn")
+    field_err = page.locator(".field-error").inner_text().lower()
+    assert "reserved" in field_err, field_err
+
+    # Phase 4: LocalStorage history persistence across reload, export buttons, remove & clear
+    page.reload(wait_until="networkidle")
+    history_items = page.locator(".history-list .history-item")
+    assert history_items.count() == 2, history_items.count()
+    assert page.locator("button:has-text('Export JSON')").is_visible()
+    assert page.locator("button:has-text('Export CSV')").is_visible()
+
+    history_items.first.locator("button:has-text('Remove')").click()
+    assert history_items.count() == 1
+    page.reload(wait_until="networkidle")
+    assert page.locator(".history-list .history-item").count() == 1
+
+    page.click("button:has-text('Clear all')")
+    page.click("button:has-text('Confirm clear')")
+    assert page.locator(".history-list .history-item").count() == 0
+
+    # Privacy toggle disables saving
+    page.uncheck("#history-enabled-toggle")
+    page.fill("#url", "https://example.com/no-history")
+    page.fill("#custom-alias", "")
+    page.select_option("#expiry", "")
+    with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as nohist_resp:
+        page.click("button.submit-btn")
+    assert nohist_resp.value.status == 201
+    assert page.locator(".history-list .history-item").count() == 0
+    page.check("#history-enabled-toggle")
 
     page.set_viewport_size({"width": 375, "height": 812})
     mobile = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
@@ -116,7 +192,8 @@ def verify_isolated_e2e(browser):
     print(f"ISOLATED {ISOLATED_URL} E2E PASS:", {
         "api_url": api_resp.url,
         "short_url": short_url,
-        "meta_text": meta_text,
+        "custom_short_url": custom_short_url,
+        "qr_size": f"{qr_info['w']}x{qr_info['h']}",
         "clipboard_match": clip_val == short_url,
         "visit_redirect_status": redirect_resp.status,
         "mobile": mobile,
@@ -128,7 +205,8 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            verify_primary_readonly(browser)
+            if os.environ.get("SKIP_PRIMARY_READONLY") != "1":
+                verify_primary_readonly(browser)
             if os.environ.get("SKIP_ISOLATED_E2E") != "1":
                 verify_isolated_e2e(browser)
         finally:

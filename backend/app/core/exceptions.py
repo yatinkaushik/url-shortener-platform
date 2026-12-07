@@ -31,6 +31,11 @@ class ShortCodeGenerationError(AppError):
     detail = "Could not generate a unique short code. Please retry."
 
 
+class AliasConflictError(AppError):
+    status_code = 409
+    detail = "This custom alias is already in use. Please choose another."
+
+
 class DatabaseUnavailableError(AppError):
     status_code = 503
     detail = "Service temporarily unavailable. Please try again."

@@ -24,8 +24,9 @@ router = APIRouter(prefix="/api/v1", tags=["urls"])
     ],
 )
 def shorten_url(payload: ShortenRequest):
-    """Shorten an HTTP/HTTPS URL into a 7-character Base62 code."""
+    """Shorten an HTTP/HTTPS URL into a random 7-char Base62 code or a validated custom alias."""
     return shortener_service.create_short_url(
         original_url=str(payload.url),
         expires_in_minutes=payload.expires_in_minutes,
+        custom_alias=payload.custom_alias,
     )

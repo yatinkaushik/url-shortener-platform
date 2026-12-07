@@ -6,14 +6,14 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 
 ## Architecture Overview
 
-- **Nginx Gateway (`nginx`)**: Non-root (`101:101`, read-only FS) edge proxy bound to `127.0.0.1:${GATEWAY_PORT:-8081}`. Overwrites `X-Real-IP` and `X-Forwarded-For` with `$remote_addr`, enforces gateway `limit_req` (`15r/m` shorten, `180r/m` redirect, `429`), `16k` body limit, timeouts, and security headers (CSP, `nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
+- **Nginx Gateway (`nginx`)**: Non-root (`101:101`, read-only FS) edge proxy bound to `127.0.0.1:${GATEWAY_PORT:-8081}`. Overwrites `X-Real-IP` and `X-Forwarded-For` with `$remote_addr`, enforces gateway `limit_req` (`15r/m` shorten, `180r/m` redirect, `429`), `16k` body limit, timeouts, `^~` prefix / reserved-namespace routing precedence before the custom-alias regex, and security headers (CSP with `img-src 'self' data: blob:`, `nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
 - **Migrator (`migrator`)**: One-shot non-root (`10001:10001`, read-only FS) container running `python -m app.db.migrate up` using `MIGRATION_DATABASE_URL` (`urladmin`) and provisioning the least-privilege `shortener_app` runtime role.
 - **Backend (`backend`)**: Non-root (`10001:10001`, read-only FS) FastAPI + Uvicorn service running strictly with `shortener_app` runtime DB credentials (zero migration/admin credentials in its environment).
   - `app/api/`: Route handlers (`health.py`, `redirect.py`, `v1/urls.py`).
-  - `app/core/`: Validated `Settings` (`config.py`), destination URL safety validator (`url_validator.py`), trusted-proxy atomic Redis Lua rate limiter (`rate_limiter.py`), domain exceptions (`exceptions.py`), and sanitized logging (`logging.py`).
+  - `app/core/`: Validated `Settings` (`config.py`), destination URL safety validator (`url_validator.py`), custom alias & reserved-namespace validator (`alias_validator.py`), trusted-proxy atomic Redis Lua rate limiter (`rate_limiter.py`), domain exceptions (`exceptions.py`), and sanitized logging (`logging.py`).
   - `app/db/`: Connection pool & Redis client (`connection.py`), versioned SQL migration runner (`migrate.py`), and PostgreSQL repository (`url_repository.py`).
   - `app/schemas/` & `app/services/`: Request/response models (`url.py`), business logic (`shortener.py`), and positive + bounded negative caching (`cache.py`).
-- **Frontend (`frontend`)**: Non-root (`101:101`, read-only FS) React 19 + Vite 8 SPA served by Nginx using same-origin relative API requests (`/api/v1/shorten`).
+- **Frontend (`frontend`)**: Non-root (`101:101`, read-only FS) modular React 19 + Vite 8 SPA (`src/api/`, `src/components/`, `src/hooks/`, `src/utils/`) supporting optional custom aliases (`3–32` chars), preset & custom expiration (`1–525600` min), client-side QR code preview/downloads (PNG & sanitized SVG), Web Share / clipboard sharing, and browser-local `localStorage` link history (`100`-entry cap, privacy opt-out, JSON/CSV export).
 - **PostgreSQL 17 (`postgres`) & Redis 7 (`redis`)**: Isolated on `shortener_network` (no host ports). Redis is bounded with `--maxmemory 128mb --maxmemory-policy allkeys-lru`.
 
 ## Directory Structure
@@ -31,7 +31,8 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 │   ├── requirements-dev.txt    # Pinned test, coverage, and pip-audit tools
 │   ├── migrations/
 │   │   ├── 0001_initial_schema.sql
-│   │   └── 0002_optimize_indexes_and_constraints.sql
+│   │   ├── 0002_optimize_indexes_and_constraints.sql
+│   │   └── 0003_support_custom_aliases.sql
 │   ├── app/
 │   │   ├── main.py
 │   │   ├── api/
@@ -46,6 +47,11 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 │   ├── package.json
 │   ├── package-lock.json
 │   └── src/
+│       ├── api/
+│       ├── components/
+│       ├── hooks/
+│       ├── test/
+│       └── utils/
 ├── nginx/
 │   └── nginx.conf
 └── tests/                      # Full-stack isolated compose + E2E verification scripts
@@ -81,6 +87,8 @@ docker compose ps
 # Health/Ready: http://localhost:8081/health (or /ready)
 # Liveness:     http://localhost:8081/live
 # Shorten API:  POST http://localhost:8081/api/v1/shorten
+#   JSON body:  {"url": "https://example.com", "custom_alias": "my-link", "expires_in_minutes": 1440}
+#   Returns HTTP 201, HTTP 409 on duplicate/conflicting alias, HTTP 422 on validation/reserved rejection
 
 # Stop containers while preserving PostgreSQL & Redis volumes
 docker compose stop
@@ -116,9 +124,9 @@ Integration tests refuse to run against the primary `urlshortener` database (`ba
    python tests/verify_browser.py
    python tests/verify_isolated_api.py
    ```
-4. **Frontend lint, build, and audit:**
+4. **Frontend Vitest suite, lint, build, and audit:**
    ```bash
-   cd frontend && npm ci && npm run lint && npm run build && npm audit
+   cd frontend && npm ci && npm test && npm run lint && npm run build && npm audit
    ```
 5. **Tear down isolated test resources:**
    ```bash
@@ -129,4 +137,4 @@ Integration tests refuse to run against the primary `urlshortener` database (`ba
 
 - Syntactic URL validation cannot detect private DNS hostnames, DNS rebinding, or external phishing sites (see [SECURITY.md](SECURITY.md)).
 - Localhost runs over HTTP (`8081`) without HSTS; public deployment requires TLS termination, HSTS, and Redis authentication (`--requirepass`).
-- Authentication, analytics, custom aliases, expired-row purging, and QR codes are not yet implemented.
+- Authentication, analytics, server-side link management/history, and expired-row purging are not yet implemented.

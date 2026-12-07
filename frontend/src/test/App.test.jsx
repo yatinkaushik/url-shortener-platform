@@ -1,0 +1,304 @@
+import React from "react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import jsQR from "jsqr";
+import QRCode from "qrcode";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../App";
+import { HISTORY_ENABLED_KEY, HISTORY_STORAGE_KEY } from "../hooks/useLinkHistory";
+import { serializeHistoryToCsv, serializeHistoryToJson } from "../utils/exportHistory";
+import * as qrGenerator from "../utils/qrGenerator";
+
+function mockJsonResponse(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(body),
+  };
+}
+
+describe("URL Shortener Frontend", () => {
+  beforeEach(() => {
+    vi.spyOn(qrGenerator, "generateQrAssets").mockImplementation(async (shortUrl) => ({
+      pngDataUrl: `data:image/png;base64,${btoa(shortUrl)}`,
+      svgString: `<svg xmlns="http://www.w3.org/2000/svg"><text>${shortUrl}</text></svg>`,
+    }));
+  });
+
+  it("creates a default random short link, renders result, copies, and saves to history", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      mockJsonResponse(201, {
+        short_code: "AbC1234",
+        short_url: "http://localhost:8081/AbC1234",
+        original_url: "https://example.com/random",
+        created_at: "2026-12-07T12:00:00Z",
+        expires_at: null,
+      })
+    );
+
+    render(<App />);
+    await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/random");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+
+    const matches = await screen.findAllByText("http://localhost:8081/AbC1234");
+    expect(matches.length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("https://example.com/random").length).toBeGreaterThanOrEqual(1);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/v1/shorten",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ url: "https://example.com/random" }),
+      })
+    );
+
+    // QR preview & PNG download attribute
+    const qrImg = screen.getByAltText("QR code for AbC1234");
+    expect(qrImg).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Download PNG/i })).toHaveAttribute(
+      "download",
+      "AbC1234-qr.png"
+    );
+
+    // Clipboard copy
+    const resultCard = screen.getByText("Your Short Link").closest(".result-card");
+    await user.click(within(resultCard).getByRole("button", { name: /^Copy$/i }));
+    expect(writeText).toHaveBeenCalledWith("http://localhost:8081/AbC1234");
+    expect(await within(resultCard).findByText("Copied")).toBeInTheDocument();
+
+    // History persisted
+    const saved = JSON.parse(window.localStorage.getItem(HISTORY_STORAGE_KEY));
+    expect(saved).toHaveLength(1);
+    expect(saved[0].short_code).toBe("AbC1234");
+  });
+
+  it("validates custom aliases and rejects reserved aliases client-side", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    render(<App />);
+
+    await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/path");
+    const aliasInput = screen.getByLabelText(/Custom Alias/i);
+
+    await user.type(aliasInput, "-bad");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+    expect(screen.getAllByText(/starting and ending with a letter or number/i).length).toBeGreaterThan(0);
+
+    await user.clear(aliasInput);
+    await user.type(aliasInput, "Admin");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+    expect(screen.getAllByText(/reserved by the application/i).length).toBeGreaterThan(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("handles HTTP 409 custom alias conflict and API/network errors", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        mockJsonResponse(409, { detail: "This custom alias is already in use. Please choose another." })
+      )
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    render(<App />);
+    await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/a");
+    await user.type(screen.getByLabelText(/Custom Alias/i), "my-alias");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+
+    expect(
+      await screen.findByText("This custom alias is already in use. Please choose another.")
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+    expect(await screen.findByText(/Unable to reach the server/i)).toBeInTheDocument();
+  });
+
+  it("supports expiration presets and validates custom expiration minutes", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      mockJsonResponse(201, {
+        short_code: "exp-1",
+        short_url: "http://localhost:8081/exp-1",
+        original_url: "https://example.com/exp",
+        created_at: "2026-12-07T12:00:00Z",
+        expires_at: "2026-12-07T12:45:00Z",
+      })
+    );
+
+    render(<App />);
+    await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/exp");
+    await user.selectOptions(screen.getByLabelText(/Expiration Period/i), "custom");
+
+    const customInput = screen.getByLabelText(/Custom Expiration/i);
+    await user.type(customInput, "999999");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+    expect(screen.getByText(/Expiration must be between 1 and 525600/i)).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    await user.clear(customInput);
+    await user.type(customInput, "45");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+
+    await waitFor(() =>
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "/api/v1/shorten",
+        expect.objectContaining({
+          body: JSON.stringify({ url: "https://example.com/exp", expires_in_minutes: 45 }),
+        })
+      )
+    );
+  });
+
+  it("handles clipboard failures and QR generation failures without breaking the short link", async () => {
+    const user = userEvent.setup();
+    qrGenerator.generateQrAssets.mockRejectedValueOnce(new Error("canvas failure"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "share", { value: undefined, configurable: true });
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      mockJsonResponse(201, {
+        short_code: "qrfail1",
+        short_url: "http://localhost:8081/qrfail1",
+        original_url: "https://example.com/ok",
+        created_at: "2026-12-07T12:00:00Z",
+        expires_at: null,
+      })
+    );
+
+    render(<App />);
+    await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/ok");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+
+    expect((await screen.findAllByText("http://localhost:8081/qrfail1")).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByText(/QR preview unavailable/i)).toBeInTheDocument();
+
+    const resultCard = screen.getByText("Your Short Link").closest(".result-card");
+    await user.click(within(resultCard).getByRole("button", { name: /^Copy$/i }));
+    expect(await screen.findByText(/Could not copy to clipboard automatically/i)).toBeInTheDocument();
+  });
+
+  it("generates real scannable QR codes matching the exact short URL", async () => {
+    // Restore real generator and decode the generated pixel matrix with jsQR
+    vi.restoreAllMocks();
+    const targetUrl = "http://localhost:8081/qr-real";
+    const qrMatrix = QRCode.create(targetUrl, { errorCorrectionLevel: "M" });
+    const modules = qrMatrix.modules;
+    const size = modules.size;
+    const scale = 4;
+    const margin = 4;
+    const dim = (size + margin * 2) * scale;
+    const rgba = new Uint8ClampedArray(dim * dim * 4);
+    rgba.fill(255);
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        const dark = modules.get(r, c);
+        if (dark) {
+          for (let dy = 0; dy < scale; dy++) {
+            for (let dx = 0; dx < scale; dx++) {
+              const py = (r + margin) * scale + dy;
+              const px = (c + margin) * scale + dx;
+              const idx = (py * dim + px) * 4;
+              rgba[idx] = 15;
+              rgba[idx + 1] = 23;
+              rgba[idx + 2] = 42;
+            }
+          }
+        }
+      }
+    }
+    const decoded = jsQR(rgba, dim, dim);
+    expect(decoded?.data).toBe(targetUrl);
+
+    const svg = await QRCode.toString(targetUrl, { type: "svg", errorCorrectionLevel: "M", margin: 4 });
+    expect(svg).toContain("<svg");
+    expect(svg).not.toMatch(/<script/i);
+  });
+
+  it("persists, deduplicates, caps at 100 entries, recovers malformed storage, shows expired status, and supports removal/clearing/disabling", async () => {
+    const user = userEvent.setup();
+    // 1. Malformed localStorage recovery
+    window.localStorage.setItem(HISTORY_STORAGE_KEY, "{bad-json");
+    const { unmount } = render(<App />);
+    expect(screen.getByText(/Unable to read local browser history/i)).toBeInTheDocument();
+    unmount();
+
+    // 2. Cap at 100 + dedup + expired badge
+    const entries = Array.from({ length: 105 }, (_, i) => ({
+      short_code: `code_${i}`,
+      short_url: `http://localhost:8081/code_${i}`,
+      original_url: `https://example.com/${i}`,
+      created_at: new Date(Date.UTC(2026, 11, 1, 0, 0, i)).toISOString(),
+      expires_at: i === 104 ? "2020-01-01T00:00:00Z" : null,
+    }));
+    // Add duplicate short_code
+    entries.push({ ...entries[104] });
+    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(entries));
+
+    render(<App />);
+    expect(screen.getByText(/Recent Links \(100\)/i)).toBeInTheDocument();
+    expect(screen.getByText("Expired")).toBeInTheDocument();
+
+    // Remove one entry
+    await user.click(screen.getByRole("button", { name: /Remove code_104 from local history/i }));
+    expect(screen.getByText(/Recent Links \(99\)/i)).toBeInTheDocument();
+
+    // Clear all requires confirmation
+    await user.click(screen.getByRole("button", { name: /Clear all/i }));
+    expect(screen.getByText(/Clear all local history\?/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Confirm clear/i }));
+    expect(screen.getByText(/Recent Links \(0\)/i)).toBeInTheDocument();
+
+    // Disable history stops future writes
+    await user.click(screen.getByLabelText(/Save link history locally/i));
+    expect(window.localStorage.getItem(HISTORY_ENABLED_KEY)).toBe("false");
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      mockJsonResponse(201, {
+        short_code: "NoSave1",
+        short_url: "http://localhost:8081/NoSave1",
+        original_url: "https://example.com/private",
+        created_at: "2026-12-07T12:00:00Z",
+        expires_at: null,
+      })
+    );
+    await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/private");
+    await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
+    expect(await screen.findByText("http://localhost:8081/NoSave1")).toBeInTheDocument();
+    expect(screen.getByText(/Recent Links \(0\)/i)).toBeInTheDocument();
+    expect(window.localStorage.getItem(HISTORY_STORAGE_KEY)).toBeNull();
+  });
+
+  it("exports history safely as JSON and formula-injection-neutralized CSV", () => {
+    const sample = [
+      {
+        short_code: "csv-1",
+        short_url: "http://localhost:8081/csv-1",
+        original_url: "=CMD|'/C calc'!A0",
+        created_at: "2026-12-07T12:00:00Z",
+        expires_at: null,
+      },
+      {
+        short_code: "+evil",
+        short_url: "http://localhost:8081/+evil",
+        original_url: "https://example.com/?a=1&b=\"quoted\"",
+        created_at: "2026-12-07T12:01:00Z",
+        expires_at: "2026-12-08T12:01:00Z",
+      },
+    ];
+    const jsonOut = serializeHistoryToJson(sample);
+    expect(JSON.parse(jsonOut)).toEqual(sample);
+
+    const csvOut = serializeHistoryToCsv(sample);
+    expect(csvOut).toContain("\"'=CMD|'/C calc'!A0\"");
+    expect(csvOut).toContain("\"'+evil\"");
+    expect(csvOut).toContain("\"https://example.com/?a=1&b=\"\"quoted\"\"\"");
+  });
+});

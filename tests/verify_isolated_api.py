@@ -6,6 +6,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
+import uuid
 
 BASE = os.environ.get("TEST_GATEWAY_URL", "http://localhost:18080")
 TEST_PROJECT = os.environ.get("TEST_COMPOSE_PROJECT", "url-shortener-test")
@@ -39,7 +40,10 @@ def assert_security_headers(hdrs: dict[str, str]):
     assert hdrs.get("x-content-type-options") == "nosniff", hdrs
     assert hdrs.get("x-frame-options") == "DENY", hdrs
     assert hdrs.get("referrer-policy") == "strict-origin-when-cross-origin", hdrs
-    assert "frame-ancestors 'none'" in hdrs.get("content-security-policy", ""), hdrs
+    csp = hdrs.get("content-security-policy", "")
+    assert "frame-ancestors 'none'" in csp, hdrs
+    assert "img-src 'self' data: blob:" in csp, hdrs
+    assert "'unsafe-inline'" not in csp and "'unsafe-eval'" not in csp, hdrs
     assert "permissions-policy" in hdrs, hdrs
     assert "strict-transport-security" not in hdrs, hdrs
     # server_tokens off -> 'nginx' without version suffix
@@ -137,7 +141,84 @@ def main():
     assert res_invalid == "404" and logs_inv.count("CACHE MISS") == miss_all_before
     print("6. Negative caching (1 DB query for 2 requests) + invalid-format skip PASS")
 
-    # 7. Forged X-Forwarded-For / X-Real-IP headers MUST NOT bypass rate limit
+    # 7. Phase 4: Custom aliases, case sensitivity, 409 conflicts, reserved rejection, negative-cache overwrite
+    reset_isolated_rate_limits(redis_c)
+    run_tag = uuid.uuid4().hex[:6]
+    ca_lower = f"api-{run_tag}_1"
+    ca_upper = ca_lower.upper()
+    neg_alias = f"Neg_{run_tag}"
+
+    s_ca, h_ca, b_ca = request(
+        "POST",
+        "/api/v1/shorten",
+        {"url": "https://example.com/custom-1?src=api", "custom_alias": ca_lower, "expires_in_minutes": 120},
+    )
+    assert s_ca == 201, (s_ca, b_ca)
+    assert_security_headers(h_ca)
+    ca_body = json.loads(b_ca)
+    assert ca_body["short_code"] == ca_lower
+    assert ca_body["short_url"] == f"{BASE}/{ca_lower}"
+
+    s_redir, h_redir, _ = request("GET", f"/{ca_lower}")
+    assert s_redir == 302 and h_redir.get("location") == "https://example.com/custom-1?src=api"
+
+    # Case-sensitive distinct alias succeeds; exact duplicate returns 409; colliding random code returns 409
+    s_case, _, _ = request(
+        "POST",
+        "/api/v1/shorten",
+        {"url": "https://example.com/custom-UPPER", "custom_alias": ca_upper},
+    )
+    assert s_case == 201, s_case
+    s_upper_redir, h_upper_redir, _ = request("GET", f"/{ca_upper}")
+    assert s_upper_redir == 302 and h_upper_redir.get("location") == "https://example.com/custom-UPPER"
+
+    s_dup, h_dup, b_dup = request(
+        "POST",
+        "/api/v1/shorten",
+        {"url": "https://example.com/dup", "custom_alias": ca_lower},
+    )
+    assert s_dup == 409, (s_dup, b_dup)
+    assert_security_headers(h_dup)
+    assert "already in use" in b_dup.lower()
+
+    s_rand_dup, _, _ = request(
+        "POST",
+        "/api/v1/shorten",
+        {"url": "https://example.com/hijack", "custom_alias": code},
+    )
+    assert s_rand_dup == 409, s_rand_dup
+
+    # Reserved / invalid alias format rejected with 422
+    for reserved in ("Admin", "API", "ab", "-bad"):
+        s_res, _, _ = request(
+            "POST",
+            "/api/v1/shorten",
+            {"url": "https://example.com/res", "custom_alias": reserved},
+        )
+        assert s_res == 422, (reserved, s_res)
+
+    # Negative-cache invalidation on custom alias creation
+    s_neg1, _, _ = request("GET", f"/{neg_alias}")
+    assert s_neg1 == 404
+    s_neg_create, _, b_neg_create = request(
+        "POST",
+        "/api/v1/shorten",
+        {"url": "https://example.com/neg-overwritten", "custom_alias": neg_alias},
+    )
+    assert s_neg_create == 201, (s_neg_create, b_neg_create)
+    s_neg2, h_neg2, _ = request("GET", f"/{neg_alias}")
+    assert s_neg2 == 302 and h_neg2.get("location") == "https://example.com/neg-overwritten"
+
+    # Gateway reserved path (/Admin) serves SPA without querying backend DB
+    logs_pre_admin = subprocess.check_output(["docker", "logs", be_c], stderr=subprocess.STDOUT, text=True)
+    miss_pre_admin = logs_pre_admin.count("CACHE MISS")
+    s_admin_spa, h_admin_spa, _ = request("GET", "/Admin")
+    assert s_admin_spa == 200 and "text/html" in h_admin_spa.get("content-type", ""), (s_admin_spa, h_admin_spa)
+    logs_post_admin = subprocess.check_output(["docker", "logs", be_c], stderr=subprocess.STDOUT, text=True)
+    assert logs_post_admin.count("CACHE MISS") == miss_pre_admin
+    print("7. Phase 4 custom aliases, 409 conflicts, case sensitivity, negative cache & SPA reservation PASS")
+
+    # 8. Forged X-Forwarded-For / X-Real-IP headers MUST NOT bypass rate limit
     reset_isolated_rate_limits(redis_c)
     statuses = []
     for i in range(11):
@@ -151,7 +232,7 @@ def main():
             assert_security_headers(hdrs)
             assert int(hdrs["retry-after"]) >= 1
     assert statuses[:10] == [201] * 10 and statuses[10] == 429, statuses
-    print("7. Forged forwarding headers blocked; rate limit enforced (10x 201, 11th 429) PASS")
+    print("8. Forged forwarding headers blocked; rate limit enforced (10x 201, 11th 429) PASS")
 
     # Reset isolated rate limits cleanly after saturation test
     reset_isolated_rate_limits(redis_c)

@@ -1,7 +1,7 @@
 # Security Policy & Threat Model (`SECURITY.md`)
 
 **Scope:** URL Shortener platform (`nginx` gateway, `frontend` React SPA, `backend` FastAPI service, `postgres` 17, `redis` 7).  
-**Environment Baseline:** Local containerized deployment bound to `127.0.0.1:8081` over HTTP (not yet exposed to public internet; authentication, analytics, and custom aliases are not implemented).
+**Environment Baseline:** Local containerized deployment bound to `127.0.0.1:8081` over HTTP supporting custom aliases, client-side QR codes, and browser-local link history (authentication, server-side user history, and analytics are not yet implemented).
 
 ---
 
@@ -12,7 +12,8 @@
 | **PostgreSQL Database (`urlshortener.urls`)** | Integrity & availability of short-code-to-URL mappings; destination URLs may contain query tokens or user links | `postgres` container (`url-shortener_postgres_data` volume) |
 | **Database Credentials (`urladmin`, `shortener_app`)** | High: `urladmin` owns schema/migrations; `shortener_app` holds runtime `SELECT`/`INSERT` privileges | `.env` (gitignored), Compose runtime/migrator env vars |
 | **Redis State (`url:*`, `ratelimit:*`)** | Availability & abuse enforcement (cache + rate-limit counters) | `redis` container (`url-shortener_redis_data` volume) |
-| **Short-Code Namespace (`[0-9a-zA-Z]{7}`)** | Collision integrity and unpredictability (`62^7 ≈ 3.52 × 10^12` codes) | `secrets.choice` in backend |
+| **Short-Code & Alias Namespace (`3–32` chars)** | Collision integrity, non-predictability of random Base62 (`[0-9a-zA-Z]{7}`, `62^7 ≈ 3.52 × 10^12`), and route non-shadowing | `secrets.choice` + `alias_validator.py` + `chk_urls_short_code_format` |
+| **Browser-Local Link History** | Stored strictly on client (`localStorage`, max 100 entries, opt-out toggle) — never sent to backend except creation payloads | User browser storage (`urlShortener.linkHistory.v1`) |
 | **Service Availability** | Resistance to flood, DB exhaustion, and Redis memory exhaustion | Nginx gateway + FastAPI + Postgres + Redis |
 
 ---
@@ -67,6 +68,9 @@ This service returns HTTP `302 Found` with a `Location` header; **the backend ne
 | **Denial of Service** | Redis outage bypasses shortening rate limit or crashes redirects | **Explicit Policy** | `POST /api/v1/shorten` **fails closed** (`503`) when Redis is down; `GET /{short_code}` **fails open** to PostgreSQL while Nginx `limit_req` still bounds redirect traffic. |
 | **Elevation of Privilege** | Backend runtime connects to PostgreSQL as superuser `urladmin` with full DDL/role access; migration creds in runtime env | **Demonstrated (Fixed in Phase 3)** | Dedicated non-superuser `shortener_app` role (`SELECT, INSERT` on `urls`, `USAGE, SELECT` on `urls_id_seq`, `SELECT` on `schema_migrations`). One-shot `migrator` executes DDL separately; `backend` never receives `urladmin` credentials. |
 | **Elevation of Privilege** | Runtime containers run as `root` with writable root filesystems and Linux capabilities | **Demonstrated (Fixed in Phase 3)** | `backend`, `migrator`, `frontend`, and `nginx` run as non-root users (`appuser` / `nginx`) with `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`, and minimal `tmpfs` mounts. |
+| **Tampering / Route Shadowing** | User picks custom alias colliding with `/api/*`, `/admin`, `/health`, `/assets/*`, path traversal, or existing/expired links | **Mitigated in Phase 4** | Enforced identically via `alias_validator.py` (`RESERVED_ALIASES` case-insensitive, strict `^[0-9a-zA-Z][0-9a-zA-Z_-]{1,30}[0-9a-zA-Z]$`), random generator skip check, Nginx `^~` + `(?i)` reserved route precedence, and atomic PostgreSQL `UNIQUE` (`409` on conflict; expired aliases never reused/overwritten). |
+| **Tampering / XSS / Exfiltration (QR)** | External QR service leaks URLs; inline SVG rendering executes scripts; CSP weakened to `unsafe-inline` | **Mitigated in Phase 4** | Zero external QR calls (`qrcode` runs client-side). Preview renders sanitized PNG data URI (`img-src 'self' data: blob:` only; no `'unsafe-inline'` / `'unsafe-eval'`); SVG download passes DOM-based element/attribute allowlist sanitization (`qrGenerator.js`) into a `Blob` download. |
+| **Information Disclosure / Injection (Export)** | Local history leaks on shared devices; CSV export executes spreadsheet formulas (`=`, `+`, `-`, `@`) | **Mitigated in Phase 4** | History stays in `localStorage` only (`100` entry cap, opt-out toggle, `Remove`, two-step `Clear all`). `serializeHistoryToCsv` neutralizes formula-leading characters with `'` prefix. |
 
 ---
 
@@ -77,6 +81,7 @@ This service returns HTTP `302 Found` with a `Location` header; **the backend ne
 3. **Internal Redis Without Authentication:** Redis runs unauthenticated on the isolated `shortener_network` (no host port). Adding `--requirepass` + TLS is recommended before multi-tenant or cross-host deployment.
 4. **No User Authentication / Authorization:** Anyone able to reach the gateway can shorten URLs (bounded by rate limits). Authentication, link ownership, and abuse reporting belong to a future phase.
 5. **Fixed-Window Burst:** Fixed 60s counters allow up to `2x` limit right across minute boundaries; sliding-window or token-bucket algorithms can replace the Lua script later if stricter smoothing is needed.
+6. **Redis `allkeys-lru` Cache & Rate-Limit Eviction Risk:** Redis currently uses `--maxmemory 128mb --maxmemory-policy allkeys-lru` to bound cache memory (`url:*`), which shares the same keyspace as `ratelimit:*` counters. Under heavy memory pressure, LRU eviction could evict active rate-limit counters early. For multi-node/public production, separate cache and rate-limit Redis databases/instances (using `noeviction` for rate-limit state).
 
 ---
 
