@@ -6,15 +6,16 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 
 ## Architecture Overview
 
-- **Nginx Gateway (`nginx`)**: Non-root (`101:101`, read-only FS) edge proxy bound to `127.0.0.1:${GATEWAY_PORT:-8081}`. Overwrites `X-Real-IP` and `X-Forwarded-For` with `$remote_addr`, enforces gateway `limit_req` (`15r/m` shorten, `30r/m` auth mutations, `180r/m` redirect, `429`), `16k` body limit, timeouts, `^~` prefix / reserved-namespace routing (`login`, `register`, `dashboard`, `account`, `settings`) before the custom-alias regex, and security headers (CSP with `img-src 'self' data: blob:`, `nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
-- **Migrator (`migrator`)**: One-shot non-root (`10001:10001`, read-only FS) container running `python -m app.db.migrate up` using `MIGRATION_DATABASE_URL` (`urladmin`) and provisioning the least-privilege `shortener_app` runtime role.
+- **Nginx Gateway (`nginx`)**: Non-root (`101:101`, read-only FS) edge proxy bound to `127.0.0.1:${GATEWAY_PORT:-8081}`. Overwrites `X-Real-IP` and `X-Forwarded-For` with `$remote_addr`, enforces gateway `limit_req` (`15r/m` shorten, `30r/m` auth mutations, `180r/m` redirect, `429`), `16k` body limit, timeouts, `^~` prefix / reserved-namespace routing (`login`, `register`, `dashboard`, `account`, `settings`, `analytics`) before the custom-alias regex, and security headers (CSP with `style-src 'self'`, `img-src 'self' data: blob:`, `nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
+- **Migrator (`migrator`)**: One-shot non-root (`10001:10001`, read-only FS) container running `python -m app.db.migrate up` using `MIGRATION_DATABASE_URL` (`urladmin`) and provisioning both least-privilege roles (`shortener_app` for the API and `shortener_worker` for analytics ingestion/pruning).
 - **Backend (`backend`)**: Non-root (`10001:10001`, read-only FS) FastAPI + Uvicorn service running strictly with `shortener_app` runtime DB credentials (zero migration/admin credentials in its environment).
-  - `app/api/`: Route handlers (`health.py`, `redirect.py`, `v1/urls.py`, `v1/auth.py`, `v1/links.py`).
-  - `app/core/`: Validated `Settings` (`config.py`), Argon2id & session/CSRF crypto (`security.py`), auth/CSRF dependencies (`dependencies.py`), destination URL safety validator (`url_validator.py`), custom alias & reserved-namespace validator (`alias_validator.py`), trusted-proxy atomic Redis Lua rate limiter (`rate_limiter.py`), domain exceptions (`exceptions.py`), and sanitized logging (`logging.py`).
-  - `app/db/`: Connection pool & dual Redis clients (`connection.py`), versioned SQL migration runner (`migrate.py`), PostgreSQL URL repository (`url_repository.py`), and auth/session repository (`auth_repository.py`).
-  - `app/schemas/` & `app/services/`: Request/response models (`url.py`, `auth.py`), business logic (`shortener.py`, `auth.py`), and positive + bounded negative caching (`cache.py`).
-- **Frontend (`frontend`)**: Non-root (`101:101`, read-only FS) modular React 19 + Vite 8 SPA (`src/api/`, `src/components/`, `src/context/`, `src/hooks/`, `src/utils/`) supporting anonymous shortening + optional accounts (`/login`, `/register`, `/dashboard`, `/account`), personal link CRUD/filtering/pagination, optional custom aliases (`3–32` chars), preset & custom expiration (`1–525600` min), client-side QR code preview/downloads (PNG & sanitized SVG), Web Share / clipboard sharing, and browser-local `localStorage` link history (`100`-entry cap, privacy opt-out, JSON/CSV export, separate from account-owned links).
-- **PostgreSQL 17 (`postgres`), Cache Redis (`redis`), & Rate-Limit Redis (`redis-ratelimit`)**: Isolated on `shortener_network` (no host ports). URL cache Redis uses `--maxmemory 128mb --maxmemory-policy allkeys-lru`; rate-limit Redis uses `--maxmemory 64mb --maxmemory-policy noeviction` so cache churn cannot evict security counters.
+  - `app/api/`: Route handlers (`health.py`, `redirect.py`, `v1/urls.py`, `v1/auth.py`, `v1/links.py`, `v1/analytics.py`).
+  - `app/core/`: Validated `Settings` (`config.py`), Argon2id & session/CSRF crypto (`security.py`), auth/CSRF dependencies (`dependencies.py`), destination URL safety validator (`url_validator.py`), custom alias & reserved-namespace validator (`alias_validator.py`), privacy-conscious analytics pseudonymization & referrer/UA parser (`analytics_parser.py`), trusted-proxy atomic Redis Lua rate limiter (`rate_limiter.py`), domain exceptions (`exceptions.py`), and sanitized logging (`logging.py`).
+  - `app/db/`: Connection pool & triple Redis clients (`connection.py`), versioned SQL migration runner (`migrate.py`), PostgreSQL URL, auth/session, and analytics repositories (`url_repository.py`, `auth_repository.py`, `analytics_repository.py`).
+  - `app/schemas/` & `app/services/`: Request/response models (`url.py`, `auth.py`, `analytics.py`), business logic (`shortener.py`, `auth.py`, `analytics_ingest.py`, `analytics_query.py`), and positive + bounded negative caching (`cache.py`).
+- **Analytics Worker (`analytics-worker`)**: Non-root (`10001:10001`, read-only FS) asynchronous background consumer (`app/workers/analytics_worker.py`) connecting strictly as `shortener_worker` (`SELECT, INSERT, DELETE` on `click_events` only; zero access to `users`, `user_sessions`, or `urls`). Consumes `analytics:clicks` from `redis-analytics` in idempotent batches (`ON CONFLICT (event_id) DO NOTHING`), recovers crashed consumer entries (`XAUTOCLAIM`), routes poisoned messages to a bounded DLQ (`analytics:clicks:dlq`), and prunes events older than `ANALYTICS_RETENTION_DAYS` (supports `--once` and `--prune-only`).
+- **Frontend (`frontend`)**: Non-root (`101:101`, read-only FS) modular React 19 + Vite 8 SPA (`src/api/`, `src/components/`, `src/context/`, `src/hooks/`, `src/utils/`) supporting anonymous shortening, optional accounts (`/login`, `/register`, `/dashboard`, `/account`), personal link CRUD/filtering/pagination, owner-scoped click analytics (`/analytics`, `/analytics/:shortCode`) with zero-inline-style SVG trend charts & breakdowns + formula-safe CSV/JSON downloads, optional custom aliases (`3–32` chars), preset & custom expiration (`1–525600` min), client-side QR code preview/downloads (PNG & sanitized SVG), Web Share / clipboard sharing, and browser-local `localStorage` link history (`100`-entry cap, privacy opt-out, JSON/CSV export, separate from account-owned links).
+- **PostgreSQL 17 (`postgres`), Cache Redis (`redis`), Rate-Limit Redis (`redis-ratelimit`), & Analytics Redis (`redis-analytics`)**: Isolated on `shortener_network` (no host ports). URL cache Redis uses `--maxmemory 128mb --maxmemory-policy allkeys-lru`; rate-limit Redis uses `--maxmemory 64mb --maxmemory-policy noeviction`; analytics stream Redis uses `--maxmemory 64mb --maxmemory-policy noeviction` with AOF persistence (`analytics_redis_data`) and capped `MAXLEN ~ 50000` streams so neither cache churn nor rate-limit pressure disrupts click buffering or redirect availability.
 
 ## Directory Structure
 
@@ -33,14 +34,16 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 │   │   ├── 0001_initial_schema.sql
 │   │   ├── 0002_optimize_indexes_and_constraints.sql
 │   │   ├── 0003_support_custom_aliases.sql
-│   │   └── 0004_auth_sessions_and_link_ownership.sql
+│   │   ├── 0004_auth_sessions_and_link_ownership.sql
+│   │   └── 0005_click_analytics_events.sql
 │   ├── app/
 │   │   ├── main.py
 │   │   ├── api/
 │   │   ├── core/
 │   │   ├── db/
 │   │   ├── schemas/
-│   │   └── services/
+│   │   ├── services/
+│   │   └── workers/
 │   └── tests/                  # Unit, migration, API, and security regression tests
 ├── frontend/
 │   ├── Dockerfile
@@ -70,8 +73,10 @@ cp .env.example .env
 Key settings (all documented in `.env.example`):
 - **Separated Database Roles:**
   - `POSTGRES_USER` / `POSTGRES_PASSWORD` / `MIGRATION_DATABASE_URL`: Administrative/migration role (`urladmin`) used only by `postgres` and the one-shot `migrator` container.
-  - `APP_DB_USER` / `APP_DB_PASSWORD` / `DATABASE_URL`: Least-privilege non-superuser role (`shortener_app`) with `SELECT, INSERT` and column-scoped `UPDATE` on `urls`, `SELECT, INSERT` and column-scoped `UPDATE` on `users`, session lifecycle grants on `user_sessions`, sequence usage grants, and `SELECT` on `schema_migrations` (`DELETE` prohibited on `urls` and `users`).
-- **Dual Redis & Trusted Proxy Rate Limiting:** `REDIS_URL` (`redis`, URL cache), `RATE_LIMIT_REDIS_URL` (`redis-ratelimit`, non-evicting counters), `TRUSTED_PROXY_CIDRS`, shorten/redirect/auth/link-management limits (`fail_closed=True` on shortening, auth, and link management).
+  - `APP_DB_USER` / `APP_DB_PASSWORD` / `DATABASE_URL`: Least-privilege non-superuser role (`shortener_app`) with `SELECT, INSERT` and column-scoped `UPDATE` on `urls`, `SELECT, INSERT` and column-scoped `UPDATE` on `users`, session lifecycle grants on `user_sessions`, `SELECT` on `click_events` & `schema_migrations`, and sequence usage grants (`DELETE` prohibited on `urls`, `users`, and `click_events`).
+  - `WORKER_DB_USER` / `WORKER_DB_PASSWORD` / `WORKER_DATABASE_URL`: Dedicated least-privilege role (`shortener_worker`) with `SELECT, INSERT, DELETE` on `click_events` and sequence usage on `click_events_id_seq` only (zero access to `users`, `user_sessions`, `urls`, or `schema_migrations`).
+- **Triple Redis & Trusted Proxy Rate Limiting:** `REDIS_URL` (`redis`, URL cache), `RATE_LIMIT_REDIS_URL` (`redis-ratelimit`, non-evicting counters), `ANALYTICS_REDIS_URL` (`redis-analytics`, Redis Stream click buffering), `TRUSTED_PROXY_CIDRS`, shorten/redirect/auth/link/analytics limits (`fail_closed=True` on shortening, auth, link management, and analytics endpoints; fail-open on analytics ingest during redirects).
+- **Privacy-Conscious Click Analytics:** `ANALYTICS_ENABLED` (`true`), `ANALYTICS_HMAC_SECRET` (must differ from `CSRF_SECRET_KEY` and be >=32 chars in `production`), `ANALYTICS_INGEST_TIMEOUT_SECONDS` (`0.35`), `ANALYTICS_STREAM_MAXLEN` (`50000`), `ANALYTICS_RETENTION_DAYS` (`90`), `ANALYTICS_QUERY_TIMEOUT_MS` (`3000`), `MAX_ANALYTICS_RANGE_DAYS` (`90`), `RATE_LIMIT_ANALYTICS_LIMIT` (`60` / `60s`). Unique visitor estimates use daily UTC-rotated HMAC-SHA256 digests (`v1:{YYYY-MM-DD}:{ip}`); raw IPs, full UAs, query-bearing referrers, and auth cookies are never persisted.
 - **Authentication, Sessions & CSRF (`local_dev` mode):** `CSRF_SECRET_KEY` (must be >=32 chars in `production`), `SESSION_IDLE_TTL_SECONDS`, `SESSION_ABSOLUTE_TTL_SECONDS`, `COOKIE_SECURE` (required `true` in production; HTTP exception on localhost development only). Notice local-dev mode validates email syntax only and does not verify email ownership or provide self-service password recovery until an external email delivery service is configured.
 - **Destination Safety & Cache:** `MAX_DESTINATION_URL_LENGTH` (`2048`), `ALLOW_LOCAL_DESTINATION_URLS` (`false` default), `CACHE_NEGATIVE_TTL_SECONDS` (`30`), `DEFAULT_CACHE_TTL_SECONDS` (`604800`).
 - **Docs & CORS:** `CORS_ORIGINS` (no wildcard `*`), `CORS_ALLOW_CREDENTIALS` (`false`), `ENABLE_API_DOCS` (disabled automatically when `APP_ENV=production` unless overridden).
@@ -86,12 +91,14 @@ docker compose up -d --build --wait
 docker compose ps
 
 # Access primary endpoints
-# Web UI:       http://localhost:8081  (/login, /register, /dashboard, /account, /settings)
+# Web UI:       http://localhost:8081  (/login, /register, /dashboard, /analytics, /account, /settings)
 # Health/Ready: http://localhost:8081/health (or /ready)
 # Liveness:     http://localhost:8081/live
 # Shorten API:  POST http://localhost:8081/api/v1/shorten
 # Auth API:     /api/v1/auth/{csrf,me,register,login,logout,change-password,sessions}
 # Links API:    /api/v1/links (GET list, GET/PATCH/DELETE /{short_code})
+# Analytics:    /api/v1/analytics/{overview,links/{short_code},export}
+# Prune CLI:    docker compose exec analytics-worker python -m app.workers.analytics_worker --prune-only
 
 # Stop containers while preserving PostgreSQL & Redis volumes
 docker compose stop
@@ -126,6 +133,7 @@ Integration tests refuse to run against the primary `urlshortener` database (`ba
    docker exec url-shortener-test-backend-1 pip-audit -r requirements-dev.txt
    python tests/verify_browser.py
    python tests/verify_isolated_api.py
+   python tests/benchmark_phase6.py
    ```
 4. **Frontend Vitest suite, lint, build, and audit:**
    ```bash
@@ -139,5 +147,5 @@ Integration tests refuse to run against the primary `urlshortener` database (`ba
 ## Known Limitations
 
 - Syntactic URL validation cannot detect private DNS hostnames, DNS rebinding, or external phishing sites (see [SECURITY.md](SECURITY.md)).
-- Localhost runs in `local_dev` HTTP mode (`8081`) without HSTS or outbound email delivery; public deployment requires HTTPS termination, HSTS, `COOKIE_SECURE=true`, unique `CSRF_SECRET_KEY`, email ownership verification, self-service password recovery, and Redis authentication (`--requirepass`).
-- Click analytics and scheduled expired-row purging are not yet implemented.
+- Localhost runs in `local_dev` HTTP mode (`8081`) without HSTS or outbound email delivery; public deployment requires HTTPS termination, HSTS, `COOKIE_SECURE=true`, unique `CSRF_SECRET_KEY` and `ANALYTICS_HMAC_SECRET`, email ownership verification, self-service password recovery, and Redis authentication (`--requirepass`).
+- Unique visitor counts in analytics are upper-bound estimates partitioned by UTC day (`daily_rotated_hmac_upper_bound`) rather than cross-day tracking; scheduled expired-link cleanup and multi-region/external geo enrichment remain out of scope.

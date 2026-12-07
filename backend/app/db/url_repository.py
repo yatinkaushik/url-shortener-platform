@@ -1,9 +1,19 @@
 from datetime import datetime
+import threading
 from typing import Optional, Tuple
 
 from psycopg import sql
 
 from app.db.connection import get_db_connection
+
+_insert_tls = threading.local()
+
+
+def consume_last_inserted_id() -> Optional[int]:
+    """Return and clear the thread-local DB row ID recorded by insert_short_url."""
+    val = getattr(_insert_tls, "last_url_id", None)
+    _insert_tls.last_url_id = None
+    return val
 
 _SORT_COLUMNS = {
     "created_at": sql.SQL("created_at"),
@@ -39,26 +49,28 @@ def insert_short_url(
     title: Optional[str] = None,
 ) -> datetime:
     """Persist a new short URL mapping (anonymous or user-owned) and return created_at."""
+    _insert_tls.last_url_id = None
     with get_db_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
                 """
                 INSERT INTO urls (short_code, original_url, expires_at, owner_id, title)
                 VALUES (%s, %s, %s, %s, %s)
-                RETURNING created_at;
+                RETURNING id, created_at;
                 """,
                 (short_code, original_url, expires_at, owner_id, title),
             )
-            created_at = cursor.fetchone()[0]
+            row = cursor.fetchone()
             connection.commit()
-    return created_at
+    _insert_tls.last_url_id = row[0]
+    return row[1]
 
 
 def get_url_by_short_code(
     short_code: str,
-) -> Optional[Tuple[str, Optional[datetime], bool, bool]]:
+) -> Optional[Tuple[int, str, Optional[datetime], bool, bool]]:
     """
-    Fetch original_url, expires_at, is_owned, and is_disabled for redirect resolution.
+    Fetch id, original_url, expires_at, is_owned, and is_disabled for redirect resolution.
     Returns None if no matching short_code exists.
     """
     with get_db_connection() as connection:
@@ -66,6 +78,7 @@ def get_url_by_short_code(
             cursor.execute(
                 """
                 SELECT
+                    id,
                     original_url,
                     expires_at,
                     (owner_id IS NOT NULL) AS is_owned,
@@ -78,7 +91,16 @@ def get_url_by_short_code(
             row = cursor.fetchone()
     if not row:
         return None
-    return row[0], row[1], bool(row[2]), bool(row[3])
+    return int(row[0]), row[1], row[2], bool(row[3]), bool(row[4])
+
+
+def get_url_id_by_short_code(short_code: str) -> Optional[int]:
+    """Fetch stable url_id for backfilling legacy cached entries without url_id metadata."""
+    with get_db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM urls WHERE short_code = %s;", (short_code,))
+            row = cursor.fetchone()
+    return int(row[0]) if row else None
 
 
 def get_owned_link(short_code: str, owner_id: int) -> Optional[dict]:

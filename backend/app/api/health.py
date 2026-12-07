@@ -2,7 +2,12 @@ import logging
 from fastapi import APIRouter, HTTPException
 
 from app.core.config import settings
-from app.db.connection import get_db_connection, rate_limit_redis_client, redis_client
+from app.db.connection import (
+    analytics_redis_client,
+    get_db_connection,
+    rate_limit_redis_client,
+    redis_client,
+)
 from app.db.migrate import are_migrations_current
 from app.schemas.url import HealthResponse
 
@@ -37,6 +42,7 @@ def _evaluate_readiness() -> HealthResponse:
         "migrations": "unknown",
         "redis": "unknown",
         "rate_limiter": "unknown",
+        "analytics": "disabled" if not settings.ANALYTICS_ENABLED else "unknown",
     }
 
     try:
@@ -69,17 +75,26 @@ def _evaluate_readiness() -> HealthResponse:
         logger.warning("Readiness rate-limiter Redis check degraded: %s", type(exc).__name__)
         services["rate_limiter"] = "degraded"
 
+    if settings.ANALYTICS_ENABLED:
+        try:
+            analytics_redis_client.ping()
+            services["analytics"] = "healthy"
+        except Exception as exc:
+            logger.warning("Readiness analytics Redis check degraded: %s", type(exc).__name__)
+            services["analytics"] = "degraded"
+
     if services["database"] != "healthy" or services["migrations"] != "healthy":
         raise HTTPException(
             status_code=503,
             detail={"status": "unhealthy", "services": services},
         )
 
-    overall = (
-        "healthy"
-        if services["redis"] == "healthy" and services["rate_limiter"] == "healthy"
-        else "degraded"
+    optional_ok = (
+        services["redis"] == "healthy"
+        and services["rate_limiter"] == "healthy"
+        and services["analytics"] in {"healthy", "disabled"}
     )
+    overall = "healthy" if optional_ok else "degraded"
     return HealthResponse(status=overall, services=services)
 
 

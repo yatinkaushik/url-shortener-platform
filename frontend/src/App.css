@@ -744,3 +744,161 @@ button.submit-btn:disabled {
     grid-template-columns: 1fr;
   }
 }
+
+/* Phase 6: Analytics Views, SVG Charts & Meters */
+.analytics-controls {
+  margin-top: 1rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.date-preset-row {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.custom-range-form {
+  margin-top: 0.75rem;
+}
+
+.back-btn {
+  margin-bottom: 0.5rem;
+}
+
+.analytics-card {
+  margin-top: 1rem;
+  background-color: #0f172a;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.9rem;
+}
+
+.analytics-card h2,
+.analytics-card h3 {
+  font-size: 0.98rem;
+  margin-bottom: 0.65rem;
+}
+
+.analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.chart-wrap {
+  width: 100%;
+}
+
+.chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.chart-axis {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.chart-bar {
+  fill: var(--primary);
+}
+
+.chart-bar-empty {
+  fill: rgba(148, 163, 184, 0.25);
+}
+
+.chart-axis-labels {
+  margin-top: 0.4rem;
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.breakdown-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.breakdown-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.breakdown-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+}
+
+.breakdown-name {
+  color: var(--text);
+  word-break: break-word;
+}
+
+.breakdown-count {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.breakdown-meter {
+  width: 100%;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  appearance: none;
+  border: none;
+  background-color: #1e293b;
+}
+
+.breakdown-meter::-webkit-progress-bar {
+  background-color: #1e293b;
+  border-radius: 4px;
+}
+
+.breakdown-meter::-webkit-progress-value {
+  background-color: var(--primary);
+  border-radius: 4px;
+}
+
+.breakdown-meter::-moz-progress-bar {
+  background-color: var(--primary);
+  border-radius: 4px;
+}
+
+.top-link-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.85rem;
+}
+
+.link-inline-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #60a5fa;
+  font-family: monospace;
+  font-size: 0.9rem;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+@media (max-width: 600px) {
+  .analytics-grid {
+    grid-template-columns: 1fr;
+  }
+}

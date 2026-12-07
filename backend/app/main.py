@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.health import router as health_router
 from app.api.redirect import router as redirect_router
+from app.api.v1.analytics import router as analytics_v1_router
 from app.api.v1.auth import router as auth_v1_router
 from app.api.v1.links import router as links_v1_router
 from app.api.v1.urls import router as urls_v1_router
@@ -62,6 +63,7 @@ def create_app() -> FastAPI:
     application.include_router(health_router)
     application.include_router(auth_v1_router)
     application.include_router(links_v1_router)
+    application.include_router(analytics_v1_router)
     application.include_router(urls_v1_router)
     application.include_router(redirect_router)
     return application

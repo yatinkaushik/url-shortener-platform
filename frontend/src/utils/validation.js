@@ -43,6 +43,7 @@ export const RESERVED_ALIASES = new Set([
   "qr",
   "history",
   "export",
+  "analytics",
 ]);
 
 export function validateDestinationUrlInput(rawUrl) {

@@ -1,5 +1,5 @@
 import React from "react";
-import { LayoutDashboard, Link2, LogIn, LogOut, Settings, UserPlus } from "lucide-react";
+import { BarChart3, LayoutDashboard, Link2, LogIn, LogOut, Settings, UserPlus } from "lucide-react";
 import { useAuth } from "../context/authState";
 
 export default function Navbar({ currentPath, onNavigate }) {
@@ -44,6 +44,14 @@ export default function Navbar({ currentPath, onNavigate }) {
             >
               <LayoutDashboard size={14} />
               <span>Dashboard</span>
+            </a>
+            <a
+              href="/analytics"
+              className={`nav-link ${currentPath.startsWith("/analytics") ? "active" : ""}`}
+              onClick={(e) => handleLinkClick(e, "/analytics")}
+            >
+              <BarChart3 size={14} />
+              <span>Analytics</span>
             </a>
             <a
               href="/account"

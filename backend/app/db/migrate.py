@@ -276,7 +276,75 @@ def ensure_runtime_role_privileges(
                         "ON TABLE public.user_sessions TO {};"
                     ).format(role_ident)
                 )
+
+            cursor.execute("SELECT to_regclass('public.click_events');")
+            if cursor.fetchone()[0] is not None:
+                cursor.execute(
+                    sql.SQL("GRANT SELECT ON TABLE public.click_events TO {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL("REVOKE INSERT, UPDATE, DELETE ON TABLE public.click_events FROM {};").format(role_ident)
+                )
     logger.info("Ensured least-privilege grants for runtime role '%s'.", role_name)
+
+
+def ensure_worker_role_privileges(
+    conn: psycopg.Connection,
+    role_name: str,
+    role_password: str,
+    db_name: str,
+) -> None:
+    """
+    Ensure the analytics worker role exists with strictly scoped write/prune
+    permissions on public.click_events only (zero access to users or sessions).
+    """
+    if not _ROLE_NAME_RE.fullmatch(role_name):
+        raise MigrationError("Invalid worker role name format.")
+    if not _ROLE_NAME_RE.fullmatch(db_name):
+        raise MigrationError("Invalid database name format.")
+    if not role_password:
+        raise MigrationError("WORKER_DB_PASSWORD must be non-empty when provisioning worker role.")
+
+    role_ident = sql.Identifier(role_name)
+    db_ident = sql.Identifier(db_name)
+
+    with conn.transaction():
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
+            exists = cursor.fetchone() is not None
+            if not exists:
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
+                    ).format(role_ident, sql.Literal(role_password))
+                )
+            else:
+                cursor.execute(
+                    sql.SQL(
+                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
+                    ).format(role_ident, sql.Literal(role_password))
+                )
+
+            cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_ident, role_ident))
+            cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {};").format(role_ident))
+            cursor.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM {};").format(role_ident))
+            cursor.execute(
+                sql.SQL("GRANT SELECT ON TABLE public.schema_migrations TO {};").format(role_ident)
+            )
+            cursor.execute("SELECT to_regclass('public.click_events');")
+            if cursor.fetchone()[0] is not None:
+                cursor.execute(
+                    sql.SQL("GRANT SELECT, INSERT, DELETE ON TABLE public.click_events TO {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL("REVOKE UPDATE ON TABLE public.click_events FROM {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL("GRANT USAGE, SELECT ON SEQUENCE public.click_events_id_seq TO {};").format(role_ident)
+                )
+    logger.info("Ensured least-privilege grants for worker role '%s'.", role_name)
 
 
 def run_migrations(
@@ -352,6 +420,12 @@ def run_migrations(
             if app_db_user and app_db_password:
                 db_name = os.environ.get("POSTGRES_DB") or urlparse(dsn).path.lstrip("/")
                 ensure_runtime_role_privileges(conn, app_db_user, app_db_password, db_name)
+
+            worker_db_user = os.environ.get("WORKER_DB_USER", "").strip()
+            worker_db_password = os.environ.get("WORKER_DB_PASSWORD", "")
+            if worker_db_user and worker_db_password:
+                db_name = os.environ.get("POSTGRES_DB") or urlparse(dsn).path.lstrip("/")
+                ensure_worker_role_privileges(conn, worker_db_user, worker_db_password, db_name)
         except MigrationError:
             raise
         except psycopg.Error as exc:

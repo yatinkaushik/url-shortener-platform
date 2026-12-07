@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  BarChart3,
   Check,
   Copy,
   Edit3,
@@ -456,6 +457,15 @@ export default function DashboardPage({ onNavigate }) {
                   >
                     <QrCode size={14} />
                     QR
+                  </button>
+
+                  <button
+                    type="button"
+                    className="action-btn"
+                    onClick={() => onNavigate(`/analytics/${item.short_code}`)}
+                  >
+                    <BarChart3 size={14} />
+                    Analytics
                   </button>
 
                   <button type="button" className="action-btn" onClick={() => startEditing(item)}>

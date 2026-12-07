@@ -189,3 +189,70 @@ export async function deleteOwnedLink(shortCode, { csrfToken }) {
     csrfToken,
   });
 }
+
+function buildAnalyticsParams({ startDate, endDate, granularity, includeBots } = {}) {
+  const params = new URLSearchParams();
+  if (startDate) params.set("start_date", startDate);
+  if (endDate) params.set("end_date", endDate);
+  if (granularity) params.set("granularity", granularity);
+  if (includeBots !== undefined) params.set("include_bots", String(Boolean(includeBots)));
+  return params;
+}
+
+export async function fetchAnalyticsOverview(options = {}) {
+  const params = buildAnalyticsParams(options);
+  return apiRequest(`/api/v1/analytics/overview?${params.toString()}`, { method: "GET" });
+}
+
+export async function fetchLinkAnalytics(shortCode, options = {}) {
+  const params = buildAnalyticsParams(options);
+  return apiRequest(
+    `/api/v1/analytics/links/${encodeURIComponent(shortCode)}?${params.toString()}`,
+    { method: "GET" }
+  );
+}
+
+export async function downloadAnalyticsExport({
+  format = "csv",
+  shortCode,
+  startDate,
+  endDate,
+  includeBots = true,
+} = {}) {
+  const params = buildAnalyticsParams({ startDate, endDate, includeBots });
+  params.set("format", format);
+  if (shortCode) {
+    params.set("short_code", shortCode);
+  }
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}/api/v1/analytics/export?${params.toString()}`, {
+      method: "GET",
+      credentials: "same-origin",
+    });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new ApiError(
+        "Unable to reach the server. Please verify the service is running and try again.",
+        0
+      );
+    }
+    throw err;
+  }
+  if (!res.ok) {
+    let detail = `Export failed (${res.status}).`;
+    try {
+      const json = await res.json();
+      if (typeof json?.detail === "string") detail = json.detail;
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new ApiError(detail, res.status);
+  }
+  const text = await res.text();
+  return {
+    text,
+    contentType: res.headers.get("Content-Type") || (format === "json" ? "application/json" : "text/csv"),
+    filename: shortCode ? `analytics-${shortCode}.${format}` : `analytics-overview.${format}`,
+  };
+}

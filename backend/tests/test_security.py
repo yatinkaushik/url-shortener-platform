@@ -161,8 +161,12 @@ async def test_redirect_rate_limit_cannot_be_bypassed_by_changing_short_codes(mo
     app_local = create_app()
     monkeypatch.setattr(
         shortener_service,
-        "resolve_short_url",
-        lambda code: ("https://example.com/ok", True),
+        "resolve_short_url_with_meta",
+        lambda code: shortener_service.ResolvedRedirect(
+            original_url="https://example.com/ok",
+            cache_hit=True,
+            url_id=None,
+        ),
     )
 
     # Override rate_limit threshold cleanly by calling rate_limit directly or setting counter near 120

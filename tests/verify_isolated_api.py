@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -81,6 +82,7 @@ def main():
     assert_security_headers(h)
     health_data = json.loads(b_health)
     assert health_data["services"]["rate_limiter"] == "healthy", health_data
+    assert health_data["services"]["analytics"] == "healthy", health_data
     s_doc, h_doc, _ = request("GET", "/openapi.json")
     assert s_doc == 200
     assert_security_headers(h_doc)
@@ -282,6 +284,112 @@ def main():
     assert request("PATCH", f"/api/v1/links/{own_alias}", {"is_active": True}, extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 200
     assert request("GET", f"/{own_alias}")[0] == 302
 
+    # 8b. Phase 6: Click analytics ingestion, privacy sanitization, RBAC, exports & worker idempotency
+    assert request("POST", "/api/v1/shorten", {"url": "https://example.com/reserved-an", "custom_alias": "analytics"})[0] == 422
+    s_an_spa, h_an_spa, _ = request("GET", "/analytics")
+    assert s_an_spa == 200 and "text/html" in h_an_spa.get("content-type", ""), (s_an_spa, h_an_spa)
+
+    an_alias = f"p6an-{uuid.uuid4().hex[:6]}"
+    s_an_c, _, b_an_c = request(
+        "POST",
+        "/api/v1/shorten",
+        {"url": "https://example.com/analytics-target", "custom_alias": an_alias, "title": "=SUM(A1:A2)"},
+        extra_headers={"X-CSRF-Token": csrf_a},
+        custom_opener=op_a,
+    )
+    assert s_an_c == 201, (s_an_c, b_an_c)
+
+    # Human desktop click with query-bearing Referer, human mobile Safari click, and bot click
+    assert request(
+        "GET",
+        f"/{an_alias}",
+        extra_headers={
+            "Referer": "https://News.Example.com/articles/42?token=secret-jwt#frag",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        },
+    )[0] == 302
+    assert request(
+        "GET",
+        f"/{an_alias}",
+        extra_headers={
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+        },
+    )[0] == 302
+    assert request(
+        "GET",
+        f"/{an_alias}",
+        extra_headers={"User-Agent": "curl/8.5.0"},
+    )[0] == 302
+    # HEAD and 404 misses must never be ingested as clicks
+    assert request("HEAD", f"/{an_alias}")[0] in (404, 405)
+    assert request("GET", f"/missing-{uuid.uuid4().hex[:8]}")[0] == 404
+
+    an_data = None
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        s_an, h_an, b_an = request("GET", f"/api/v1/analytics/links/{an_alias}", custom_opener=op_a)
+        assert s_an == 200, (s_an, b_an)
+        assert "no-store" in h_an.get("cache-control", "")
+        parsed_an = json.loads(b_an)
+        if parsed_an["total_clicks"] >= 3:
+            an_data = parsed_an
+            break
+        time.sleep(0.25)
+    assert an_data is not None and an_data["total_clicks"] == 3, an_data
+    assert an_data["human_clicks"] == 2 and an_data["bot_clicks"] == 1, an_data
+    assert an_data["estimated_unique_visitors"] == 1, an_data
+    assert an_data["unique_visitors_method"] == "daily_rotated_hmac_upper_bound", an_data
+    ref_labels = {r["name"] for r in an_data["referrers"]}
+    assert "news.example.com" in ref_labels and "Direct / Unknown" in ref_labels, ref_labels
+    assert "token=secret-jwt" not in json.dumps(an_data), an_data
+    assert {b["name"] for b in an_data["browsers"]}.issuperset({"Chrome", "Safari", "Bot / Automated"}), an_data["browsers"]
+    assert {d["name"] for d in an_data["devices"]}.issuperset({"Desktop", "Mobile"}), an_data["devices"]
+
+    s_nobots, _, b_nobots = request("GET", f"/api/v1/analytics/links/{an_alias}?include_bots=false", custom_opener=op_a)
+    nobots = json.loads(b_nobots)
+    assert s_nobots == 200 and nobots["human_clicks"] == 2 and sum(b["clicks"] for b in nobots["browsers"]) == 2, nobots
+
+    s_ov, h_ov, b_ov = request("GET", "/api/v1/analytics/overview", custom_opener=op_a)
+    assert s_ov == 200 and "no-store" in h_ov.get("cache-control", "")
+    ov_data = json.loads(b_ov)
+    assert any(item["short_code"] == an_alias and item["clicks"] == 3 for item in ov_data["top_links"]), ov_data
+
+    # Formula-safe CSV & JSON exports
+    s_csv, h_csv, b_csv = request("GET", f"/api/v1/analytics/export?format=csv&short_code={an_alias}", custom_opener=op_a)
+    assert s_csv == 200 and "text/csv" in h_csv.get("content-type", "") and "no-store" in h_csv.get("cache-control", "")
+    assert "attachment" in h_csv.get("content-disposition", "")
+    assert '"date_utc","short_code","referrer_host"' in b_csv and an_alias in b_csv and "news.example.com" in b_csv, b_csv
+    assert "token=secret-jwt" not in b_csv, b_csv
+
+    s_jexp, h_jexp, b_jexp = request("GET", f"/api/v1/analytics/export?format=json&short_code={an_alias}", custom_opener=op_a)
+    assert s_jexp == 200 and "application/json" in h_jexp.get("content-type", "") and "no-store" in h_jexp.get("cache-control", "")
+    jexp_rows = json.loads(b_jexp)
+    assert sum(r["clicks"] for r in jexp_rows["rows"]) == 3 and jexp_rows["rows"][0]["short_code"] == an_alias, jexp_rows
+
+    # Unauthenticated, cross-account, and anonymous-link analytics denials
+    assert request("GET", "/api/v1/analytics/overview")[0] == 401
+    assert request("GET", f"/api/v1/analytics/export?format=csv&short_code={an_alias}")[0] == 401
+    assert request("GET", f"/api/v1/analytics/links/{code}", custom_opener=op_a)[0] == 404
+
+    # Check stored click_events contain no raw IP or full referrer path/query
+    db_an_leak = subprocess.check_output(
+        [
+            "docker",
+            "exec",
+            pg_c,
+            "psql",
+            "-U",
+            "test_admin",
+            "-d",
+            "test_db",
+            "-tAc",
+            "SELECT count(*) FROM click_events WHERE referrer_host LIKE '%secret%' OR length(visitor_hash) <> 64;",
+        ],
+        text=True,
+    ).strip()
+    assert db_an_leak == "0", db_an_leak
+    print("8b. Phase 6 analytics ingestion, sanitization, bot filter & exports PASS")
+
     # Account B cross-account isolation
     pre_csrf_b = json.loads(request("GET", "/api/v1/auth/csrf", custom_opener=op_b)[2])["csrf_token"]
     s_reg_b, _, b_reg_b = request(
@@ -294,6 +402,7 @@ def main():
     assert s_reg_b == 201
     csrf_b = json.loads(b_reg_b)["csrf_token"]
     assert request("GET", f"/api/v1/links/{own_alias}", custom_opener=op_b)[0] == 404
+    assert request("GET", f"/api/v1/analytics/links/{an_alias}", custom_opener=op_b)[0] == 404
     assert request("PATCH", f"/api/v1/links/{own_alias}", {"title": "Hijack"}, extra_headers={"X-CSRF-Token": csrf_b}, custom_opener=op_b)[0] == 404
     assert request("DELETE", f"/api/v1/links/{own_alias}", extra_headers={"X-CSRF-Token": csrf_b}, custom_opener=op_b)[0] == 404
 

@@ -17,6 +17,7 @@ class CacheLookupResult:
     is_negative: bool = False
     url: Optional[str] = None
     expires_at_ts: Optional[float] = None
+    url_id: Optional[int] = None
 
 
 def get_cache_entry(short_code: str) -> CacheLookupResult:
@@ -41,12 +42,15 @@ def get_cache_entry(short_code: str) -> CacheLookupResult:
             payload = json.loads(raw)
             url = payload.get("u")
             exp_ts = payload.get("e")
+            raw_id = payload.get("id")
+            url_id = int(raw_id) if isinstance(raw_id, int) and raw_id > 0 else None
             if isinstance(url, str) and url.startswith(("http://", "https://")):
                 return CacheLookupResult(
                     hit=True,
                     is_negative=False,
                     url=url,
                     expires_at_ts=float(exp_ts) if exp_ts is not None else None,
+                    url_id=url_id,
                 )
         except Exception:
             return CacheLookupResult(hit=False)
@@ -63,21 +67,23 @@ def set_cached_url(
     original_url: str,
     ttl_seconds: int,
     expires_at: Optional[datetime] = None,
+    url_id: Optional[int] = None,
 ) -> bool:
     """
-    Store a destination URL and optional exact expiration timestamp in Redis.
+    Store a destination URL, optional stable url_id, and optional exact expiration timestamp in Redis.
     Skips caching if ttl_seconds < 1 to avoid extending short-lived expirations.
     Overwrites any existing negative-cache sentinel.
     """
     if ttl_seconds < 1:
         return False
 
-    payload = json.dumps(
-        {
-            "u": original_url,
-            "e": expires_at.timestamp() if expires_at is not None else None,
-        }
-    )
+    payload_dict = {
+        "u": original_url,
+        "e": expires_at.timestamp() if expires_at is not None else None,
+    }
+    if url_id is not None:
+        payload_dict["id"] = url_id
+    payload = json.dumps(payload_dict)
     try:
         redis_client.set(f"url:{short_code}", payload, ex=ttl_seconds)
         return True

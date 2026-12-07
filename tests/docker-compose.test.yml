@@ -35,6 +35,17 @@ services:
     networks:
       - test_net
 
+  redis-analytics:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - test_net
+
   migrator:
     build:
       context: ../backend
@@ -48,6 +59,8 @@ services:
       POSTGRES_DB: test_db
       APP_DB_USER: test_app
       APP_DB_PASSWORD: test_app_pass
+      WORKER_DB_USER: test_worker
+      WORKER_DB_PASSWORD: test_worker_pass
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,6 +85,10 @@ services:
       MIGRATION_TEST_DATABASE_URL: postgresql://test_admin:test_admin_pass@postgres:5432/test_db
       REDIS_URL: redis://redis:6379/0
       RATE_LIMIT_REDIS_URL: redis://redis-ratelimit:6379/0
+      ANALYTICS_REDIS_URL: redis://redis-analytics:6379/0
+      ANALYTICS_ENABLED: "true"
+      ANALYTICS_HMAC_SECRET: isolated-test-analytics-hmac-secret-at-least-32
+      ANALYTICS_RETENTION_DAYS: "90"
       CSRF_SECRET_KEY: isolated-test-csrf-secret-key-at-least-32-bytes
       SHORT_BASE_URL: http://localhost:18080
       CORS_ORIGINS: http://localhost:18080,http://127.0.0.1:18080
@@ -89,8 +106,47 @@ services:
         condition: service_healthy
       redis-ratelimit:
         condition: service_healthy
+      redis-analytics:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - test_net
+
+  analytics-worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: runtime
+    command: ["python", "-m", "app.workers.analytics_worker"]
+    environment:
+      DATABASE_URL: postgresql://test_worker:test_worker_pass@postgres:5432/test_db
+      REDIS_URL: redis://redis:6379/0
+      ANALYTICS_REDIS_URL: redis://redis-analytics:6379/0
+      ANALYTICS_ENABLED: "true"
+      ANALYTICS_RETENTION_DAYS: "90"
+      ANALYTICS_CLAIM_IDLE_MS: "2000"
+      APP_ENV: testing
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-analytics:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,time; assert time.time()-os.path.getmtime('/tmp/analytics_worker.heartbeat') < 20\""]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -130,6 +186,8 @@ services:
       backend:
         condition: service_healthy
       frontend:
+        condition: service_healthy
+      analytics-worker:
         condition: service_healthy
     user: "101:101"
     entrypoint: ["nginx", "-g", "daemon off;"]

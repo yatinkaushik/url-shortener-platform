@@ -75,6 +75,32 @@ services:
     networks:
       - shortener_network
 
+  redis-analytics:
+    image: redis:7-alpine
+    container_name: url-shortener-redis-analytics
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "64mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    volumes:
+      - redis_analytics_data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - shortener_network
+
   migrator:
     build:
       context: ./backend
@@ -89,6 +115,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-urlshortener}
       APP_DB_USER: ${APP_DB_USER:-shortener_app}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}
+      WORKER_DB_USER: ${WORKER_DB_USER:-shortener_worker}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?WORKER_DB_PASSWORD must be set in .env}
     depends_on:
       postgres:
         condition: service_healthy
@@ -114,6 +142,10 @@ services:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       RATE_LIMIT_REDIS_URL: ${RATE_LIMIT_REDIS_URL:-redis://redis-ratelimit:6379/0}
+      ANALYTICS_REDIS_URL: ${ANALYTICS_REDIS_URL:-redis://redis-analytics:6379/0}
+      ANALYTICS_ENABLED: ${ANALYTICS_ENABLED:-true}
+      ANALYTICS_HMAC_SECRET: ${ANALYTICS_HMAC_SECRET:-dev-local-analytics-hmac-key-not-for-prod-32}
+      ANALYTICS_RETENTION_DAYS: ${ANALYTICS_RETENTION_DAYS:-90}
       SHORT_BASE_URL: ${SHORT_BASE_URL:-http://localhost:8081}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8081,http://127.0.0.1:8081,http://localhost:5173,http://127.0.0.1:5173}
       CORS_ALLOW_CREDENTIALS: ${CORS_ALLOW_CREDENTIALS:-false}
@@ -139,6 +171,8 @@ services:
         condition: service_healthy
       redis-ratelimit:
         condition: service_healthy
+      redis-analytics:
+        condition: service_healthy
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -149,6 +183,45 @@ services:
       - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - shortener_network
+
+  analytics-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: url-shortener-worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.analytics_worker"]
+    environment:
+      DATABASE_URL: ${WORKER_DATABASE_URL:?WORKER_DATABASE_URL must be set in .env}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      ANALYTICS_REDIS_URL: ${ANALYTICS_REDIS_URL:-redis://redis-analytics:6379/0}
+      ANALYTICS_ENABLED: ${ANALYTICS_ENABLED:-true}
+      ANALYTICS_RETENTION_DAYS: ${ANALYTICS_RETENTION_DAYS:-90}
+      APP_ENV: ${APP_ENV:-development}
+      REDIS_SOCKET_TIMEOUT_SECONDS: ${REDIS_SOCKET_TIMEOUT_SECONDS:-2.0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-analytics:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,time; assert time.time()-os.path.getmtime('/tmp/analytics_worker.heartbeat') < 20\""]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -193,6 +266,8 @@ services:
         condition: service_healthy
       frontend:
         condition: service_healthy
+      analytics-worker:
+        condition: service_healthy
     user: "101:101"
     entrypoint: ["nginx", "-g", "daemon off;"]
     read_only: true
@@ -215,6 +290,7 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  redis_analytics_data:
 
 networks:
   shortener_network:

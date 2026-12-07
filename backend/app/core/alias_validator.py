@@ -41,6 +41,7 @@ RESERVED_ALIASES: frozenset[str] = frozenset(
         "qr",
         "history",
         "export",
+        "analytics",
     }
 )
 

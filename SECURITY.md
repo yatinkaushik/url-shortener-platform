@@ -1,7 +1,7 @@
 # Security Policy & Threat Model (`SECURITY.md`)
 
-**Scope:** URL Shortener platform (`nginx` gateway, `frontend` React SPA, `backend` FastAPI service, `postgres` 17, `redis` cache, `redis-ratelimit` counters).  
-**Environment Baseline:** Local containerized deployment bound to `127.0.0.1:8081` over HTTP (`local_dev` auth mode) supporting email/password user accounts, opaque server-side sessions, CSRF protection, personal link management, custom aliases, client-side QR codes, and browser-local guest history (click analytics and email verification remain deferred).
+**Scope:** URL Shortener platform (`nginx` gateway, `frontend` React SPA, `backend` FastAPI service, `analytics-worker`, `postgres` 17, `redis` cache, `redis-ratelimit` counters, `redis-analytics` stream buffer).  
+**Environment Baseline:** Local containerized deployment bound to `127.0.0.1:8081` over HTTP (`local_dev` auth mode) supporting email/password user accounts, opaque server-side sessions, CSRF protection, personal link management, privacy-conscious click analytics & formula-safe CSV/JSON reporting, custom aliases, client-side QR codes, and browser-local guest history (email verification and geo enrichment remain deferred).
 
 ---
 
@@ -9,9 +9,10 @@
 
 | Asset | Sensitivity / Value | Storage / Transit |
 | :--- | :--- | :--- |
-| **PostgreSQL Database (`users`, `user_sessions`, `urls`)** | Account identities, Argon2id digests, SHA-256 session digests, per-session CSRF secrets, ownership & lifecycle state | `postgres` container (`url-shortener_postgres_data` volume) |
-| **Database Credentials (`urladmin`, `shortener_app`)** | High: `urladmin` owns schema/migrations; `shortener_app` holds table + column-scoped runtime grants | `.env` (gitignored), Compose runtime/migrator env vars |
-| **Cache Redis (`url:*`) & Rate-Limit Redis (`ratelimit:*`)** | Disposable URL positive/negative cache separated from non-evicting rate-limit counters | `redis` (`allkeys-lru`) & `redis-ratelimit` (`noeviction`) |
+| **PostgreSQL Database (`users`, `user_sessions`, `urls`, `click_events`)** | Account identities, Argon2id digests, SHA-256 session digests, per-session CSRF secrets, ownership & lifecycle state, pseudonymized click analytics events | `postgres` container (`url-shortener_postgres_data` volume) |
+| **Database Credentials (`urladmin`, `shortener_app`, `shortener_worker`)** | High: `urladmin` owns schema/migrations; `shortener_app` holds table + column-scoped API grants; `shortener_worker` accesses `click_events` only | `.env` (gitignored), Compose runtime/worker/migrator env vars |
+| **Cache (`url:*`), Rate-Limit (`ratelimit:*`), & Analytics Stream Redis** | Disposable URL cache separated from non-evicting rate-limit counters and bounded AOF-backed click event stream (`analytics:clicks`) | `redis` (`allkeys-lru`), `redis-ratelimit` (`noeviction`), & `redis-analytics` (`noeviction`) |
+| **Cryptographic Keys (`CSRF_SECRET_KEY`, `ANALYTICS_HMAC_SECRET`)** | Independent HMAC keys separating request-forgery protection from daily-rotated visitor pseudonymization (`>=32` bytes validated in prod) | `.env` (gitignored), `backend` runtime env only |
 | **Short-Code & Alias Namespace (`3–32` chars)** | Collision integrity, non-predictability of random Base62 (`[0-9a-zA-Z]{7}`, `62^7 ≈ 3.52 × 10^12`), and route non-shadowing | `secrets.choice` + `alias_validator.py` + `chk_urls_short_code_format` |
 | **Browser-Local Link History** | Stored strictly on client (`localStorage`, max 100 entries, opt-out toggle) — never sent to backend except creation payloads | User browser storage (`urlShortener.linkHistory.v1`) |
 | **Service Availability** | Resistance to flood, DB exhaustion, and Redis memory exhaustion | Nginx gateway + FastAPI + Postgres + Redis |
@@ -33,13 +34,16 @@
   - frontend (nginx:alpine, non-root UID 101, read-only FS): serves static SPA only
   - backend (FastAPI, non-root appuser, read-only FS): validates peer IP against TRUSTED_PROXY_CIDRS
     before reading X-Real-IP; receives ONLY shortener_app runtime DB creds
+  - analytics-worker (non-root appuser, read-only FS): consumes redis-analytics streams and writes
+    ONLY to click_events using shortener_worker creds (no access to urls/users/user_sessions)
   - migrator (one-shot, non-root appuser): holds urladmin creds temporarily to run DDL migrations
         |  Internal Docker bridge (no host ports exposed)
         v
 === TRUST BOUNDARY 3: Data Stores ===
-  - postgres:17-alpine: enforces scram-sha-256 over bridge network; separates urladmin vs shortener_app
+  - postgres:17-alpine: enforces scram-sha-256 over bridge network; separates urladmin, shortener_app & shortener_worker
   - redis:7-alpine (cache): bounded maxmemory (128MB, allkeys-lru) for disposable URL cache only
   - redis-ratelimit:7-alpine (rate limit): non-persistent bounded maxmemory (64MB, noeviction) for rate limits only
+  - redis-analytics:7-alpine (stream buffer): AOF-backed bounded maxmemory (64MB, noeviction) for click event buffering
 ```
 
 **How Trust Changes Behind an External CDN or Load Balancer:**
@@ -76,6 +80,9 @@ This service returns HTTP `302 Found` with a `Location` header; **the backend ne
 | **Tampering / CSRF / Session Fixation & Hijacking** | Cross-site requests abuse session cookies; attacker fixes session before login; raw tokens stolen via XSS or localStorage | **Mitigated in Phase 5** | Opaque 256-bit `HttpOnly; SameSite=Lax; Path=/` session cookie (`Secure` mandatory in `production`), SHA-256 `token_hash` in PostgreSQL, rotation on login & password change, max `10` active sessions/user + bounded pruning. Dual-mode HMAC-signed `X-CSRF-Token` (bound to session `id`+`csrf_secret` when logged in or `HttpOnly` pre-CSRF cookie pre-login, TTL `12h`) plus `Origin`/`Referer` verification; sensitive responses send `Cache-Control: no-store`. |
 | **Elevation of Privilege / IDOR / Broken Access Control** | User guesses another user's `short_code` or `session_id`, supplies forged `owner_id`, or claims anonymous links | **Mitigated in Phase 5** | Client-supplied `owner_id`/`user_id` rejected (`422`); ownership derived solely from authenticated server session (`urls.owner_id`, `user_sessions.user_id`) and enforced in every parameterized SQL query. Nonexistent, deleted, anonymous, and unauthorized resources all return HTTP `404` identically. Runtime role uses column-level `UPDATE` (excluding `short_code`, `owner_id`, `id`, `created_at`) and cannot `DELETE` from `urls` or `users` (note: application layer enforces per-user ownership because all connections share `shortener_app` without PostgreSQL RLS). |
 | **Tampering / Cache Inconsistency (Mutable Links)** | Edited, deactivated, or deleted account links continue redirecting from stale positive Redis cache | **Mitigated in Phase 5** | Account-owned links (`owner_id IS NOT NULL`) bypass positive Redis caching and always read authoritative PostgreSQL state; mutations call best-effort `delete_cache_entry`, so Redis outages cannot leak stale positive redirects or block DB updates. Soft-deleted links permanently retain `short_code` uniqueness (`409` on reuse). Immutable anonymous links retain Redis positive/negative caching. |
+| **Information Disclosure / Privacy (Analytics PII)** | Raw client IPs, full User-Agent strings, referrer query tokens, or session cookies persisted in click telemetry | **Mitigated in Phase 6** | Visitor uniqueness uses daily UTC-rotated HMAC-SHA256 (`v1:{YYYY-MM-DD}:{ip}` keyed by `ANALYTICS_HMAC_SECRET`, distinct from `CSRF_SECRET_KEY`); raw IPs, full UAs, query/fragment/userinfo referrer components, cookies, and session tokens are discarded before queueing. Retention pruner purges `click_events` older than `ANALYTICS_RETENTION_DAYS` (`90` days). |
+| **Elevation of Privilege / IDOR / Formula Injection (Analytics)** | Unauthorized users query anonymous/other-account analytics; CSV exports trigger Excel/Sheets formula execution; heavy queries DoS Postgres | **Mitigated in Phase 6** | Analytics endpoints require authentication (`401`), scope every SQL aggregation by `u.owner_id = %s` (returning uniform `404` for nonexistent, anonymous, or foreign links), enforce `60/60s` rate limiting, `SET LOCAL statement_timeout = '3000ms'`, `90`-day range caps, `5000`-row export caps, and prefix `' ` formula neutralization (`=`, `+`, `-`, `@`, tab/CR). Frontend renders SVG charts and `<progress>` meters with zero inline `style={{}}` under `style-src 'self'`. |
+| **Denial of Service / Pipeline Isolation (Analytics Worker)** | Analytics stream outage or consumer crash breaks redirects or duplicates click counts; compromised worker reads user credentials | **Mitigated in Phase 6** | Redirect path emits asynchronously after `302` resolution with `0.35s` ingest timeout and fails open (returns `302` while `/health` reports `analytics: degraded`). Worker runs under `shortener_worker` (least privilege on `click_events` only), inserts idempotently via `ON CONFLICT (event_id) DO NOTHING`, recovers pending entries (`XAUTOCLAIM`), and isolates poison payloads to `analytics:clicks:dlq`. |
 
 ---
 
@@ -83,7 +90,7 @@ This service returns HTTP `302 Found` with a `Location` header; **the backend ne
 
 1. **Syntactic URL Validation Limits:** Rejecting literal private/loopback IPs and `localhost` does **not** prevent hostname-based internal DNS names (e.g. `intranet.corp`), DNS rebinding, or external phishing sites (no DNS lookup or external Safe Browsing API is called). A syntactically valid URL is **not** guaranteed safe.
 2. **HTTP-Only Localhost Deployment:** TLS and HSTS are intentionally omitted for `http://localhost:8081` (`COOKIE_SECURE=false` localhost exception only). Public deployment **must** terminate TLS 1.2+ at a reverse proxy/ingress, enforce `COOKIE_SECURE=true`, configure a unique `CSRF_SECRET_KEY`, and enable `Strict-Transport-Security`.
-3. **Internal Redis Without Authentication:** Both `redis` and `redis-ratelimit` run unauthenticated on the isolated `shortener_network` (no host port). Adding `--requirepass` + TLS is recommended before multi-tenant or cross-host deployment.
+3. **Internal Redis Without Authentication:** Cache, rate-limit, and analytics Redis instances (`redis`, `redis-ratelimit`, `redis-analytics`) run unauthenticated on the isolated `shortener_network` (no host port). Adding `--requirepass` + TLS is recommended before multi-tenant or cross-host deployment.
 4. **Local-Development Authentication Mode Limits:** Because zero paid/external email infrastructure is configured, Phase 5 validates email syntax only without verifying email ownership or offering self-service password recovery (and duplicate email registration returns `409`). Public deployment requires email verification, rate-limited signed recovery tokens, and operational anomaly monitoring.
 5. **Fixed-Window Burst:** Fixed 60s/300s counters allow up to `2x` limit right across window boundaries; sliding-window or token-bucket algorithms can replace the Lua script later if stricter smoothing is needed.
 6. **Cache vs. Rate-Limit Eviction Separation:** Dedicated `redis-ratelimit` (`--maxmemory 64mb --maxmemory-policy noeviction`) isolates rate-limit counters from `redis` (`--maxmemory 128mb --maxmemory-policy allkeys-lru`). Under extreme memory exhaustion (`64mb` full), `redis-ratelimit` refuses new counter writes and triggers fail-closed `503` on sensitive auth/shorten routes rather than silently resetting attacker limits.

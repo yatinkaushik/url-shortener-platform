@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ApiError, createShortUrl } from "./api/urlShortenerApi";
+import AnalyticsView from "./components/AnalyticsView";
 import { AccountPage, LoginPage, RegisterPage } from "./components/AuthPages";
 import DashboardPage from "./components/DashboardPage";
 import HistoryList from "./components/HistoryList";
@@ -91,6 +92,11 @@ function AppShell() {
     content = <RegisterPage onNavigate={navigate} />;
   } else if (currentPath === "/dashboard") {
     content = <DashboardPage onNavigate={navigate} />;
+  } else if (currentPath === "/analytics") {
+    content = <AnalyticsView onNavigate={navigate} />;
+  } else if (currentPath.startsWith("/analytics/")) {
+    const code = decodeURIComponent(currentPath.slice("/analytics/".length));
+    content = <AnalyticsView shortCode={code} onNavigate={navigate} />;
   } else if (currentPath === "/account") {
     content = <AccountPage onNavigate={navigate} />;
   } else {

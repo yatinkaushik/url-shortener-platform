@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import uuid
 from playwright.sync_api import sync_playwright
 
@@ -54,6 +55,7 @@ def verify_primary_readonly(browser):
     # Read-only health check from same-origin browser context
     health = page.evaluate("async () => { const r = await fetch('/health'); return { status: r.status, body: await r.json() }; }")
     assert health["status"] == 200 and health["body"]["status"] == "healthy", health
+    assert health["body"]["services"]["analytics"] == "healthy", health
 
     # Mobile check on primary
     page.set_viewport_size({"width": 375, "height": 812})
@@ -61,7 +63,7 @@ def verify_primary_readonly(browser):
     assert mobile["sw"] <= mobile["vw"], mobile
 
     # Direct SPA routes work cleanly on primary (read-only)
-    for route, heading_re in [("/login", "Sign In"), ("/register", "Create Account")]:
+    for route, heading_re in [("/login", "Sign In"), ("/register", "Create Account"), ("/analytics", "Sign In")]:
         r_spa = page.goto(f"{PRIMARY_URL}{route}", wait_until="networkidle")
         assert r_spa.status == 200, (route, r_spa.status)
         assert page.locator("h1").inner_text().strip() == heading_re
@@ -294,6 +296,94 @@ console.log(out ? out.data : '');
     r_react = ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0)
     assert r_react.status == 302 and r_react.headers.get("location") == "https://example.com/pw-owned-v2"
 
+    # Phase 6: Generate additional typed redirect traffic on owned_alias and verify analytics UI
+    r_ref = ctx.request.get(
+        f"{ISOLATED_URL}/{owned_alias}",
+        max_redirects=0,
+        headers={
+            "Referer": "https://docs.example.org/guide?secret=token-99",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        },
+    )
+    assert r_ref.status == 302
+
+    item_li.locator("button:has-text('Analytics')").click()
+    page.wait_for_selector("#analytics-heading")
+    deadline = time.monotonic() + 12.0
+    total_txt = "0"
+    while time.monotonic() < deadline:
+        total_txt = page.locator('[data-testid="analytics-total-clicks"]').inner_text().strip()
+        if total_txt.isdigit() and int(total_txt) >= 3:
+            break
+        page.wait_for_timeout(400)
+        page.click("button:has-text('Last 7d')")
+    assert total_txt.isdigit() and int(total_txt) >= 3, total_txt
+    assert page.locator("svg[aria-label*='Click trend bar chart'] rect").count() >= 1
+    assert page.locator("section[aria-labelledby='analytics-heading'] [style]").count() == 0
+    assert "docs.example.org" in page.locator("section[aria-labelledby='analytics-heading']").inner_text()
+    assert "token-99" not in page.locator("section[aria-labelledby='analytics-heading']").inner_text()
+
+    # Date range filters & bot toggle in UI
+    page.click("button:has-text('Last 24h')")
+    page.wait_for_selector('[data-testid="analytics-total-clicks"]')
+    page.click("button:has-text('Custom')")
+    page.click("button:has-text('Apply Range')")
+    page.wait_for_selector('[data-testid="analytics-total-clicks"]')
+    page.uncheck("#analytics-include-bots")
+    page.wait_for_selector('[data-testid="analytics-total-clicks"]')
+    page.check("#analytics-include-bots")
+
+    # Export CSV & JSON from dashboard
+    with page.expect_download() as csv_dl:
+        page.click("button:has-text('Export CSV')")
+    csv_path = csv_dl.value.path()
+    csv_text = open(csv_path, encoding="utf-8").read()
+    assert owned_alias in csv_text and "docs.example.org" in csv_text, csv_text
+
+    with page.expect_download() as json_dl:
+        page.click("button:has-text('Export JSON')")
+    json_path = json_dl.value.path()
+    json_payload = json.loads(open(json_path, encoding="utf-8").read())
+    assert sum(r["clicks"] for r in json_payload["rows"]) >= 3, json_payload
+
+    # Account-wide /analytics overview & mobile viewport check
+    page.click("nav a:has-text('Analytics')")
+    page.wait_for_url(f"{ISOLATED_URL}/analytics")
+    page.locator("section[aria-labelledby='analytics-heading']").get_by_text(owned_alias).first.wait_for()
+    page.set_viewport_size({"width": 375, "height": 812})
+    an_mobile = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
+    assert an_mobile["sw"] <= an_mobile["vw"], an_mobile
+    page.set_viewport_size({"width": 1280, "height": 800})
+
+    # Analytics resilience when redis-analytics stops: redirect still returns 302, /health reports degraded
+    test_proj = os.environ.get("TEST_COMPOSE_PROJECT", "url-shortener-test")
+    subprocess.check_call(
+        ["docker", "compose", "-p", test_proj, "-f", "tests/docker-compose.test.yml", "stop", "redis-analytics"],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        r_deg_redir = ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0)
+        assert r_deg_redir.status == 302, r_deg_redir.status
+        r_deg_health = ctx.request.get(f"{ISOLATED_URL}/health")
+        assert r_deg_health.status == 200
+        deg_body = r_deg_health.json()
+        assert deg_body["services"]["analytics"] == "degraded", deg_body
+    finally:
+        subprocess.check_call(
+            ["docker", "compose", "-p", test_proj, "-f", "tests/docker-compose.test.yml", "start", "redis-analytics"],
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.check_call(
+            ["docker", "compose", "-p", test_proj, "-f", "tests/docker-compose.test.yml", "restart", "analytics-worker"],
+            stdout=subprocess.DEVNULL,
+        )
+        time.sleep(1.5)
+
+    # Return to /dashboard to continue lifecycle + cross-account checks
+    page.click("nav a:has-text('Dashboard')")
+    page.wait_for_selector("#dashboard-heading")
+    item_li = page.locator("ul[aria-label='Owned short links'] li", has_text=owned_alias)
+
     # Account B in isolated context cannot see or mutate Account A's link
     ctx_b = browser.new_context(viewport={"width": 1280, "height": 800})
     page_b = ctx_b.new_page()
@@ -307,6 +397,10 @@ console.log(out ? out.data : '');
     page_b.wait_for_selector("#dashboard-heading")
     assert page_b.locator("ul[aria-label='Owned short links'] li").count() == 0
     assert ctx_b.request.get(f"{ISOLATED_URL}/api/v1/links/{owned_alias}").status == 404
+    assert ctx_b.request.get(f"{ISOLATED_URL}/api/v1/analytics/links/{owned_alias}").status == 404
+    page_b.goto(f"{ISOLATED_URL}/analytics/{owned_alias}", wait_until="networkidle")
+    page_b.wait_for_selector(".error-banner")
+    page_b.wait_for_timeout(150)
     ctx_b.close()
 
     # Delete owned link and verify deleted alias cannot be reclaimed (409)

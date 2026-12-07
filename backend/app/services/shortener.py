@@ -1,8 +1,9 @@
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import logging
 import math
 import secrets
 import time
-from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
 from psycopg.errors import UniqueViolation
@@ -45,20 +46,24 @@ def _insert_link_record(
     expires_at: Optional[datetime],
     owner_id: Optional[int],
     title: Optional[str],
-) -> datetime:
+) -> Tuple[Optional[int], datetime]:
     if owner_id is None and title is None:
-        return url_repository.insert_short_url(
+        created_at = url_repository.insert_short_url(
             short_code=short_code,
             original_url=original_url,
             expires_at=expires_at,
         )
-    return url_repository.insert_short_url(
-        short_code=short_code,
-        original_url=original_url,
-        expires_at=expires_at,
-        owner_id=owner_id,
-        title=title,
-    )
+    else:
+        created_at = url_repository.insert_short_url(
+            short_code=short_code,
+            original_url=original_url,
+            expires_at=expires_at,
+            owner_id=owner_id,
+            title=title,
+        )
+    consume_fn = getattr(url_repository, "consume_last_inserted_id", None)
+    url_id = consume_fn() if callable(consume_fn) else None
+    return url_id, created_at
 
 
 def _sync_cache_after_create(
@@ -68,6 +73,7 @@ def _sync_cache_after_create(
     cache_ttl: int,
     expires_at: Optional[datetime],
     owner_id: Optional[int],
+    url_id: Optional[int] = None,
 ) -> None:
     """
     Immutable anonymous links use Redis positive + negative cache.
@@ -75,12 +81,21 @@ def _sync_cache_after_create(
     clearing any stale negative-cache sentinel on creation.
     """
     if owner_id is None:
-        cache_service.set_cached_url(
-            short_code,
-            original_url,
-            cache_ttl,
-            expires_at=expires_at,
-        )
+        if url_id is not None:
+            cache_service.set_cached_url(
+                short_code,
+                original_url,
+                cache_ttl,
+                expires_at=expires_at,
+                url_id=url_id,
+            )
+        else:
+            cache_service.set_cached_url(
+                short_code,
+                original_url,
+                cache_ttl,
+                expires_at=expires_at,
+            )
     else:
         cache_service.delete_cache_entry(short_code)
 
@@ -106,7 +121,7 @@ def create_short_url(
 
     if custom_alias is not None:
         try:
-            created_at = _insert_link_record(
+            url_id, created_at = _insert_link_record(
                 short_code=custom_alias,
                 original_url=original_url,
                 expires_at=expires_at,
@@ -123,6 +138,7 @@ def create_short_url(
             cache_ttl=cache_ttl,
             expires_at=expires_at,
             owner_id=owner_id,
+            url_id=url_id,
         )
         logger.info(
             "Created custom alias %s (owned=%s) -> %s",
@@ -143,7 +159,7 @@ def create_short_url(
     for _ in range(settings.MAX_SHORT_CODE_RETRIES):
         short_code = generate_short_code()
         try:
-            created_at = _insert_link_record(
+            url_id, created_at = _insert_link_record(
                 short_code=short_code,
                 original_url=original_url,
                 expires_at=expires_at,
@@ -156,6 +172,7 @@ def create_short_url(
                 cache_ttl=cache_ttl,
                 expires_at=expires_at,
                 owner_id=owner_id,
+                url_id=url_id,
             )
             logger.info(
                 "Created short URL %s (owned=%s) -> %s",
@@ -179,12 +196,45 @@ def create_short_url(
     raise ShortCodeGenerationError()
 
 
-def resolve_short_url(short_code: str) -> Tuple[str, bool]:
+@dataclass(frozen=True)
+class ResolvedRedirect:
+    url_id: Optional[int]
+    original_url: str
+    cache_hit: bool
+
+
+def _backfill_legacy_cache_url_id(short_code: str, entry: cache_service.CacheLookupResult) -> Optional[int]:
+    if not settings.ANALYTICS_ENABLED:
+        return None
+    try:
+        url_id = url_repository.get_url_id_by_short_code(short_code)
+    except Exception:
+        return None
+    if url_id is not None and entry.url:
+        now_ts = time.time()
+        if entry.expires_at_ts is None:
+            ttl = settings.DEFAULT_CACHE_TTL_SECONDS
+            exp_dt = None
+        else:
+            remaining = math.floor(entry.expires_at_ts - now_ts)
+            ttl = min(remaining, settings.DEFAULT_CACHE_TTL_SECONDS)
+            exp_dt = datetime.fromtimestamp(entry.expires_at_ts, tz=timezone.utc)
+        if ttl >= 1:
+            cache_service.set_cached_url(
+                short_code,
+                entry.url,
+                ttl,
+                expires_at=exp_dt,
+                url_id=url_id,
+            )
+    return url_id
+
+
+def resolve_short_url_with_meta(short_code: str) -> ResolvedRedirect:
     """
-    Resolve a short code or alias.
+    Resolve a short code or alias and return stable url_id + destination + cache flag.
     - Immutable anonymous links use Redis positive + negative cache-aside.
-    - Mutable account-owned links bypass positive cache and always read authoritative PostgreSQL state.
-    Returns (original_url, cache_hit). Raises ShortLinkNotFoundError if missing, disabled, or expired.
+    - Mutable account-owned links bypass positive cache and read PostgreSQL directly.
     """
     entry = cache_service.get_cache_entry(short_code)
     if entry.hit:
@@ -195,8 +245,11 @@ def resolve_short_url(short_code: str) -> Tuple[str, bool]:
             logger.info("Cached short code %s has reached expiration boundary.", short_code)
             raise ShortLinkNotFoundError()
         if entry.url:
+            url_id = entry.url_id
+            if url_id is None:
+                url_id = _backfill_legacy_cache_url_id(short_code, entry)
             logger.info("CACHE HIT: %s -> %s", short_code, sanitize_url_for_log(entry.url))
-            return entry.url, True
+            return ResolvedRedirect(url_id=url_id, original_url=entry.url, cache_hit=True)
 
     logger.info("CACHE MISS: %s. Querying PostgreSQL...", short_code)
     row = url_repository.get_url_by_short_code(short_code)
@@ -204,12 +257,15 @@ def resolve_short_url(short_code: str) -> Tuple[str, bool]:
         cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
         raise ShortLinkNotFoundError()
 
+    url_id: Optional[int] = None
     if len(row) == 2:
         original_url, expires_at = row
         is_owned = False
         is_disabled = False
-    else:
+    elif len(row) == 4:
         original_url, expires_at, is_owned, is_disabled = row
+    else:
+        url_id, original_url, expires_at, is_owned, is_disabled = row
 
     if is_disabled:
         logger.info("Short code %s is deactivated or deleted.", short_code)
@@ -228,13 +284,28 @@ def resolve_short_url(short_code: str) -> Tuple[str, bool]:
         cache_ttl = settings.DEFAULT_CACHE_TTL_SECONDS
 
     if not is_owned and cache_ttl >= 1:
-        cache_service.set_cached_url(
-            short_code,
-            original_url,
-            cache_ttl,
-            expires_at=expires_at,
-        )
-    return original_url, False
+        if url_id is not None:
+            cache_service.set_cached_url(
+                short_code,
+                original_url,
+                cache_ttl,
+                expires_at=expires_at,
+                url_id=url_id,
+            )
+        else:
+            cache_service.set_cached_url(
+                short_code,
+                original_url,
+                cache_ttl,
+                expires_at=expires_at,
+            )
+    return ResolvedRedirect(url_id=url_id, original_url=original_url, cache_hit=False)
+
+
+def resolve_short_url(short_code: str) -> Tuple[str, bool]:
+    """Backward-compatible wrapper returning (original_url, cache_hit)."""
+    resolved = resolve_short_url_with_meta(short_code)
+    return resolved.original_url, resolved.cache_hit
 
 
 def _to_owned_link_response(row: dict, now_utc: datetime) -> OwnedLinkResponse:

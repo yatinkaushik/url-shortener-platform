@@ -35,6 +35,7 @@ class Settings(BaseSettings):
 
     REDIS_URL: str = Field(..., repr=False)
     RATE_LIMIT_REDIS_URL: Optional[str] = Field(default=None, repr=False)
+    ANALYTICS_REDIS_URL: Optional[str] = Field(default=None, repr=False)
     REDIS_SOCKET_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0.0, le=30.0)
 
     SHORT_BASE_URL: str = "http://localhost:8081"
@@ -87,6 +88,29 @@ class Settings(BaseSettings):
     RATE_LIMIT_AUTH_SESSIONS_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
     RATE_LIMIT_LINKS_MANAGE_LIMIT: int = Field(default=60, ge=1, le=10_000)
     RATE_LIMIT_LINKS_MANAGE_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
+    RATE_LIMIT_ANALYTICS_LIMIT: int = Field(default=60, ge=1, le=10_000)
+    RATE_LIMIT_ANALYTICS_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
+
+    # Phase 6: Click analytics configuration
+    ANALYTICS_ENABLED: bool = True
+    ANALYTICS_HMAC_SECRET: str = Field(
+        default="dev-local-analytics-hmac-key-not-for-prod-32",
+        repr=False,
+    )
+    ANALYTICS_INGEST_TIMEOUT_SECONDS: float = Field(default=0.35, gt=0.0, le=5.0)
+    ANALYTICS_STREAM_NAME: str = "analytics:clicks"
+    ANALYTICS_DLQ_STREAM_NAME: str = "analytics:clicks:dlq"
+    ANALYTICS_CONSUMER_GROUP: str = "analytics_workers"
+    ANALYTICS_STREAM_MAXLEN: int = Field(default=50_000, ge=100, le=5_000_000)
+    ANALYTICS_DLQ_MAXLEN: int = Field(default=1000, ge=10, le=100_000)
+    ANALYTICS_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    ANALYTICS_CLAIM_IDLE_MS: int = Field(default=15_000, ge=500, le=3_600_000)
+    ANALYTICS_MAX_RETRIES: int = Field(default=5, ge=1, le=50)
+    ANALYTICS_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650)
+    ANALYTICS_RETENTION_BATCH_SIZE: int = Field(default=1000, ge=50, le=10_000)
+    ANALYTICS_PRUNE_INTERVAL_SECONDS: int = Field(default=3600, ge=60, le=86400)
+    ANALYTICS_QUERY_TIMEOUT_MS: int = Field(default=3000, ge=250, le=30000)
+    MAX_ANALYTICS_RANGE_DAYS: int = Field(default=90, ge=1, le=365)
 
     DEFAULT_CACHE_TTL_SECONDS: int = Field(default=7 * 24 * 60 * 60, ge=60)
     CACHE_NEGATIVE_TTL_SECONDS: int = Field(default=30, ge=1, le=3600)
@@ -106,7 +130,7 @@ class Settings(BaseSettings):
             raise ValueError("SHORT_BASE_URL must be a valid HTTP or HTTPS URL.")
         return value.strip().rstrip("/")
 
-    @field_validator("REDIS_URL", "RATE_LIMIT_REDIS_URL")
+    @field_validator("REDIS_URL", "RATE_LIMIT_REDIS_URL", "ANALYTICS_REDIS_URL")
     @classmethod
     def validate_redis_url(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -169,11 +193,24 @@ class Settings(BaseSettings):
                 )
             if self.COOKIE_SECURE is False:
                 raise ValueError("COOKIE_SECURE cannot be false in production.")
+            if self.ANALYTICS_ENABLED and (
+                not self.ANALYTICS_HMAC_SECRET
+                or len(self.ANALYTICS_HMAC_SECRET) < 32
+                or "not-for-prod" in self.ANALYTICS_HMAC_SECRET
+                or self.ANALYTICS_HMAC_SECRET == self.CSRF_SECRET_KEY
+            ):
+                raise ValueError(
+                    "ANALYTICS_HMAC_SECRET must be a distinct >=32 char secret in production."
+                )
         return self
 
     @property
     def effective_rate_limit_redis_url(self) -> str:
         return self.RATE_LIMIT_REDIS_URL or self.REDIS_URL
+
+    @property
+    def effective_analytics_redis_url(self) -> str:
+        return self.ANALYTICS_REDIS_URL or self.REDIS_URL
 
     @property
     def effective_cookie_secure(self) -> bool:
