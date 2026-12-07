@@ -14,7 +14,16 @@ SHORT_CODE_PATTERN = re.compile(rf"^[0-9a-zA-Z]{{{settings.SHORT_CODE_LENGTH}}}$
 
 @router.get(
     "/{short_code}",
-    dependencies=[Depends(rate_limit(limit=120, window_seconds=60))],
+    dependencies=[
+        Depends(
+            rate_limit(
+                scope="redirect",
+                limit=settings.RATE_LIMIT_REDIRECT_LIMIT,
+                window_seconds=settings.RATE_LIMIT_REDIRECT_WINDOW_SECONDS,
+                fail_closed=False,
+            )
+        )
+    ],
 )
 def redirect_to_url(short_code: str):
     """Resolve a 7-character Base62 short code and redirect (302 Found)."""

@@ -13,13 +13,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional
+from urllib.parse import urlparse
 
 import psycopg
+from psycopg import sql
 
 from app.core.config import settings
 from app.core.exceptions import MigrationError
@@ -165,6 +168,63 @@ def _record_migration(
         )
 
 
+_ROLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+
+
+def ensure_runtime_role_privileges(
+    conn: psycopg.Connection,
+    role_name: str,
+    role_password: str,
+    db_name: str,
+) -> None:
+    """
+    Ensure a dedicated non-superuser runtime role exists with least-privilege
+    grants for URL shortening, redirection, and readiness verification only.
+    """
+    if not _ROLE_NAME_RE.fullmatch(role_name):
+        raise MigrationError("Invalid runtime role name format.")
+    if not _ROLE_NAME_RE.fullmatch(db_name):
+        raise MigrationError("Invalid database name format.")
+    if not role_password:
+        raise MigrationError("APP_DB_PASSWORD must be non-empty when provisioning runtime role.")
+
+    role_ident = sql.Identifier(role_name)
+    db_ident = sql.Identifier(db_name)
+
+    with conn.transaction():
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
+            exists = cursor.fetchone() is not None
+            if not exists:
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
+                    ).format(role_ident, sql.Literal(role_password))
+                )
+            else:
+                cursor.execute(
+                    sql.SQL(
+                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
+                    ).format(role_ident, sql.Literal(role_password))
+                )
+
+            cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_ident, role_ident))
+            cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {};").format(role_ident))
+            cursor.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM {};").format(role_ident))
+            cursor.execute(
+                sql.SQL("GRANT SELECT, INSERT ON TABLE public.urls TO {};").format(role_ident)
+            )
+            cursor.execute(
+                sql.SQL("GRANT USAGE, SELECT ON SEQUENCE public.urls_id_seq TO {};").format(role_ident)
+            )
+            cursor.execute(
+                sql.SQL("GRANT SELECT ON TABLE public.schema_migrations TO {};").format(role_ident)
+            )
+    logger.info("Ensured least-privilege grants for runtime role '%s'.", role_name)
+
+
 def run_migrations(
     conninfo: Optional[str] = None,
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
@@ -232,6 +292,12 @@ def run_migrations(
                         elapsed_ms,
                     )
                     applied_now.append(migration.version)
+
+            app_db_user = os.environ.get("APP_DB_USER", "").strip()
+            app_db_password = os.environ.get("APP_DB_PASSWORD", "")
+            if app_db_user and app_db_password:
+                db_name = os.environ.get("POSTGRES_DB") or urlparse(dsn).path.lstrip("/")
+                ensure_runtime_role_privileges(conn, app_db_user, app_db_password, db_name)
         except MigrationError:
             raise
         except psycopg.Error as exc:

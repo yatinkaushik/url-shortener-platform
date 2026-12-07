@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test:
         [
@@ -25,14 +27,53 @@ services:
     image: redis:7-alpine
     container_name: url-shortener-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "128mb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+      ]
     volumes:
       - redis_data:/data
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - shortener_network
+
+  migrator:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: url-shortener-migrator
+    restart: "no"
+    command: ["python", "-m", "app.db.migrate", "up"]
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL must be set in .env}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      POSTGRES_DB: ${POSTGRES_DB:-urlshortener}
+      APP_DB_USER: ${APP_DB_USER:-shortener_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - shortener_network
 
@@ -43,13 +84,39 @@ services:
       target: runtime
     container_name: url-shortener-backend
     restart: unless-stopped
-    env_file:
-      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SHORT_BASE_URL: ${SHORT_BASE_URL:-http://localhost:8081}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8081,http://127.0.0.1:8081,http://localhost:5173,http://127.0.0.1:5173}
+      CORS_ALLOW_CREDENTIALS: ${CORS_ALLOW_CREDENTIALS:-false}
+      APP_ENV: ${APP_ENV:-development}
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-true}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      RATE_LIMIT_SHORTEN_LIMIT: ${RATE_LIMIT_SHORTEN_LIMIT:-10}
+      RATE_LIMIT_SHORTEN_WINDOW_SECONDS: ${RATE_LIMIT_SHORTEN_WINDOW_SECONDS:-60}
+      RATE_LIMIT_REDIRECT_LIMIT: ${RATE_LIMIT_REDIRECT_LIMIT:-120}
+      RATE_LIMIT_REDIRECT_WINDOW_SECONDS: ${RATE_LIMIT_REDIRECT_WINDOW_SECONDS:-60}
+      DEFAULT_CACHE_TTL_SECONDS: ${DEFAULT_CACHE_TTL_SECONDS:-604800}
+      CACHE_NEGATIVE_TTL_SECONDS: ${CACHE_NEGATIVE_TTL_SECONDS:-30}
+      MAX_DESTINATION_URL_LENGTH: ${MAX_DESTINATION_URL_LENGTH:-2048}
+      ALLOW_LOCAL_DESTINATION_URLS: ${ALLOW_LOCAL_DESTINATION_URLS:-false}
+      RUN_MIGRATIONS_ON_STARTUP: "false"
     depends_on:
       postgres:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
       interval: 10s
@@ -64,8 +131,19 @@ services:
       dockerfile: Dockerfile
     container_name: url-shortener-frontend
     restart: unless-stopped
+    user: "101:101"
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:uid=101,gid=101
+      - /run:uid=101,gid=101
+      - /tmp:uid=101,gid=101
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -77,7 +155,7 @@ services:
     container_name: url-shortener-gateway
     restart: unless-stopped
     ports:
-      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8081}:80"
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8081}:8080"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
@@ -85,8 +163,19 @@ services:
         condition: service_healthy
       frontend:
         condition: service_healthy
+    user: "101:101"
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:uid=101,gid=101
+      - /run:uid=101,gid=101
+      - /tmp:uid=101,gid=101
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5

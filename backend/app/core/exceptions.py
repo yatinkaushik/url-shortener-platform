@@ -36,6 +36,11 @@ class DatabaseUnavailableError(AppError):
     detail = "Service temporarily unavailable. Please try again."
 
 
+class RateLimitUnavailableError(AppError):
+    status_code = 503
+    detail = "Rate limiting temporarily unavailable. Please try again later."
+
+
 class MigrationError(RuntimeError):
     """Raised when database migration validation or execution fails."""
 

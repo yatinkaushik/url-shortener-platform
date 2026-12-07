@@ -1,8 +1,11 @@
-from typing import List, Literal, Optional
+import ipaddress
+from typing import List, Literal, Optional, Union
 from urllib.parse import quote, urlparse
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 
 
 class Settings(BaseSettings):
@@ -38,12 +41,27 @@ class Settings(BaseSettings):
         "http://localhost:8081,http://127.0.0.1:8081,"
         "http://localhost:5173,http://127.0.0.1:5173"
     )
+    CORS_ALLOW_CREDENTIALS: bool = False
+    ENABLE_API_DOCS: Optional[bool] = None
+
+    TRUSTED_PROXY_CIDRS: str = (
+        "127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+    )
+
+    RATE_LIMIT_SHORTEN_LIMIT: int = Field(default=10, ge=1, le=10_000)
+    RATE_LIMIT_SHORTEN_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
+    RATE_LIMIT_REDIRECT_LIMIT: int = Field(default=120, ge=1, le=100_000)
+    RATE_LIMIT_REDIRECT_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
 
     DEFAULT_CACHE_TTL_SECONDS: int = Field(default=7 * 24 * 60 * 60, ge=60)
+    CACHE_NEGATIVE_TTL_SECONDS: int = Field(default=30, ge=1, le=3600)
     SHORT_CODE_LENGTH: int = Field(default=7, ge=4, le=10)
     MAX_SHORT_CODE_RETRIES: int = Field(default=5, ge=1, le=20)
     MAX_EXPIRATION_MINUTES: int = Field(default=525_600, ge=1, le=5_256_000)
-    RUN_MIGRATIONS_ON_STARTUP: bool = True
+    MAX_DESTINATION_URL_LENGTH: int = Field(default=2048, ge=64, le=8192)
+    ALLOW_LOCAL_DESTINATION_URLS: bool = False
+
+    RUN_MIGRATIONS_ON_STARTUP: bool = False
 
     @field_validator("SHORT_BASE_URL")
     @classmethod
@@ -60,6 +78,28 @@ class Settings(BaseSettings):
         if parsed.scheme not in {"redis", "rediss"} or not parsed.netloc:
             raise ValueError("REDIS_URL must use redis:// or rediss:// scheme with a host.")
         return value.strip()
+
+    @field_validator("TRUSTED_PROXY_CIDRS")
+    @classmethod
+    def validate_trusted_proxy_cidrs(cls, value: str) -> str:
+        raw_items = [item.strip() for item in value.split(",") if item.strip()]
+        if not raw_items:
+            raise ValueError("TRUSTED_PROXY_CIDRS must specify at least one explicit IP or CIDR.")
+        for item in raw_items:
+            if item in {"*", "0.0.0.0/0", "::/0"}:
+                raise ValueError(
+                    "Unrestricted wildcard or all-IP ranges are not allowed in TRUSTED_PROXY_CIDRS."
+                )
+            ipaddress.ip_network(item, strict=False)
+        return ",".join(raw_items)
+
+    @field_validator("CORS_ORIGINS")
+    @classmethod
+    def validate_cors_origins(cls, value: str) -> str:
+        origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+        if "*" in origins:
+            raise ValueError("Wildcard '*' is not allowed in CORS_ORIGINS.")
+        return ",".join(origins)
 
     @model_validator(mode="after")
     def validate_cross_fields(self) -> "Settings":
@@ -84,8 +124,22 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
     @property
+    def trusted_proxy_networks(self) -> List[IPNetwork]:
+        return [
+            ipaddress.ip_network(item.strip(), strict=False)
+            for item in self.TRUSTED_PROXY_CIDRS.split(",")
+            if item.strip()
+        ]
+
+    @property
     def is_production(self) -> bool:
         return self.APP_ENV == "production"
+
+    @property
+    def docs_enabled(self) -> bool:
+        if self.ENABLE_API_DOCS is not None:
+            return self.ENABLE_API_DOCS
+        return not self.is_production
 
     @property
     def database_conninfo(self) -> str:

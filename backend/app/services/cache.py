@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+from datetime import datetime
+import json
 import logging
 from typing import Optional
 
@@ -5,21 +8,100 @@ from app.db.connection import redis_client
 
 logger = logging.getLogger("url_shortener")
 
+NEGATIVE_CACHE_SENTINEL = "__URL_SHORTENER_NEGATIVE_CACHE__"
 
-def get_cached_url(short_code: str) -> Optional[str]:
-    """Retrieve a cached destination URL from Redis, failing open if Redis is unavailable."""
+
+@dataclass(frozen=True)
+class CacheLookupResult:
+    hit: bool
+    is_negative: bool = False
+    url: Optional[str] = None
+    expires_at_ts: Optional[float] = None
+
+
+def get_cache_entry(short_code: str) -> CacheLookupResult:
+    """
+    Retrieve a positive or negative cache entry from Redis.
+    Fails open (returns cache miss) if Redis is unavailable or unparseable.
+    """
     try:
-        return redis_client.get(f"url:{short_code}")
+        raw = redis_client.get(f"url:{short_code}")
     except Exception as exc:
         logger.warning("Redis lookup failed for %s: %s", short_code, type(exc).__name__)
-        return None
+        return CacheLookupResult(hit=False)
+
+    if raw is None:
+        return CacheLookupResult(hit=False)
+
+    if raw == NEGATIVE_CACHE_SENTINEL:
+        return CacheLookupResult(hit=True, is_negative=True)
+
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+            url = payload.get("u")
+            exp_ts = payload.get("e")
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                return CacheLookupResult(
+                    hit=True,
+                    is_negative=False,
+                    url=url,
+                    expires_at_ts=float(exp_ts) if exp_ts is not None else None,
+                )
+        except Exception:
+            return CacheLookupResult(hit=False)
+
+    # Backward compatibility for plain cached HTTP(S) URLs
+    if raw.startswith(("http://", "https://")):
+        return CacheLookupResult(hit=True, is_negative=False, url=raw, expires_at_ts=None)
+
+    return CacheLookupResult(hit=False)
 
 
-def set_cached_url(short_code: str, original_url: str, ttl_seconds: int) -> bool:
-    """Store a destination URL in Redis with TTL, failing open if Redis is unavailable."""
+def set_cached_url(
+    short_code: str,
+    original_url: str,
+    ttl_seconds: int,
+    expires_at: Optional[datetime] = None,
+) -> bool:
+    """
+    Store a destination URL and optional exact expiration timestamp in Redis.
+    Skips caching if ttl_seconds < 1 to avoid extending short-lived expirations.
+    Overwrites any existing negative-cache sentinel.
+    """
+    if ttl_seconds < 1:
+        return False
+
+    payload = json.dumps(
+        {
+            "u": original_url,
+            "e": expires_at.timestamp() if expires_at is not None else None,
+        }
+    )
     try:
-        redis_client.set(f"url:{short_code}", original_url, ex=ttl_seconds)
+        redis_client.set(f"url:{short_code}", payload, ex=ttl_seconds)
         return True
     except Exception as exc:
         logger.warning("Failed to cache %s in Redis: %s", short_code, type(exc).__name__)
+        return False
+
+
+def set_negative_cache(short_code: str, ttl_seconds: int) -> bool:
+    """
+    Store a bounded negative-cache entry using SET NX EX so a stale miss lookup
+    cannot overwrite a concurrently created positive URL entry.
+    """
+    if ttl_seconds < 1:
+        return False
+    try:
+        return bool(
+            redis_client.set(
+                f"url:{short_code}",
+                NEGATIVE_CACHE_SENTINEL,
+                ex=ttl_seconds,
+                nx=True,
+            )
+        )
+    except Exception as exc:
+        logger.warning("Failed to set negative cache for %s: %s", short_code, type(exc).__name__)
         return False

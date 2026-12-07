@@ -1,3 +1,4 @@
+import os
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
@@ -11,13 +12,15 @@ from app.core.exceptions import MigrationError
 from app.db.migrate import (
     DEFAULT_MIGRATIONS_DIR,
     are_migrations_current,
+    ensure_runtime_role_privileges,
     get_migration_status,
     run_migrations,
 )
 
 
 def _admin_and_db_dsn(db_name: str) -> tuple[str, str]:
-    parsed = urlparse(settings.database_conninfo)
+    base_dsn = os.environ.get("MIGRATION_TEST_DATABASE_URL") or settings.database_conninfo
+    parsed = urlparse(base_dsn)
     admin_dsn = urlunparse(parsed._replace(path="/postgres"))
     target_dsn = urlunparse(parsed._replace(path=f"/{db_name}"))
     return admin_dsn, target_dsn
@@ -162,3 +165,29 @@ def test_migration_rollback_and_checksum_drift(tmp_path: Path):
         )
         with pytest.raises(MigrationError, match="Checksum mismatch"):
             run_migrations(conninfo=dsn, migrations_dir=tmp_path)
+
+
+@pytest.mark.integration
+def test_migration_provisions_least_privilege_runtime_role():
+    role_name = f"rt_role_{uuid.uuid4().hex[:8]}"
+    admin_dsn, _ = _admin_and_db_dsn("postgres")
+    try:
+        with ephemeral_database("mig_role") as dsn:
+            db_name = urlparse(dsn).path.lstrip("/")
+            run_migrations(conninfo=dsn)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                ensure_runtime_role_privileges(conn, role_name, "test_pw_123!", db_name)
+            rt_dsn = urlunparse(
+                urlparse(dsn)._replace(
+                    netloc=f"{role_name}:test_pw_123!@{urlparse(dsn).hostname}:{urlparse(dsn).port or 5432}"
+                )
+            )
+            with psycopg.connect(rt_dsn) as rt_conn:
+                assert are_migrations_current(rt_conn) is True
+                rt_conn.execute(
+                    "INSERT INTO urls (short_code, original_url) VALUES ('RoleTst', 'https://example.com/');"
+                )
+                rt_conn.commit()
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+            admin_conn.execute(f'DROP ROLE IF EXISTS "{role_name}";')

@@ -56,6 +56,26 @@ def test_settings_validation_rejects_invalid_values(overrides):
         Settings(**base)
 
 
+@pytest.mark.parametrize(
+    "bad_security",
+    [
+        {"TRUSTED_PROXY_CIDRS": "*"},
+        {"TRUSTED_PROXY_CIDRS": "0.0.0.0/0"},
+        {"TRUSTED_PROXY_CIDRS": ""},
+        {"TRUSTED_PROXY_CIDRS": "not-a-cidr"},
+        {"CORS_ORIGINS": "*"},
+    ],
+)
+def test_settings_rejects_unsafe_proxy_or_cors(bad_security):
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+            REDIS_URL="redis://localhost:6379/0",
+            **bad_security,
+        )
+
+
 def test_settings_requires_database_config(monkeypatch):
     for var in ("DATABASE_URL", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"):
         monkeypatch.delenv(var, raising=False)
@@ -64,6 +84,7 @@ def test_settings_requires_database_config(monkeypatch):
 
 
 def test_production_env_disables_openapi_docs(monkeypatch):
+    monkeypatch.delenv("ENABLE_API_DOCS", raising=False)
     prod_settings = Settings(
         _env_file=None,
         APP_ENV="production",

@@ -3,6 +3,7 @@ from typing import Dict, Optional
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 
 from app.core.config import settings
+from app.core.url_validator import validate_destination_url
 
 
 class ShortenRequest(BaseModel):
@@ -16,11 +17,17 @@ class ShortenRequest(BaseModel):
         description="Optional duration in minutes (max 525600 / 1 year) after which the short URL expires.",
     )
 
+    @field_validator("url", mode="before")
+    @classmethod
+    def validate_raw_url(cls, value: object) -> object:
+        if isinstance(value, str):
+            return validate_destination_url(value)
+        return value
+
     @field_validator("url")
     @classmethod
-    def validate_http_url(cls, value: AnyHttpUrl) -> AnyHttpUrl:
-        if value.scheme not in {"http", "https"}:
-            raise ValueError("Only HTTP and HTTPS URLs are supported.")
+    def validate_parsed_url(cls, value: AnyHttpUrl) -> AnyHttpUrl:
+        validate_destination_url(str(value))
         return value
 
 

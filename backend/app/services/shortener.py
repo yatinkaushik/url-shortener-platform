@@ -1,5 +1,7 @@
 import logging
+import math
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
@@ -43,7 +45,12 @@ def create_short_url(
                 original_url=original_url,
                 expires_at=expires_at,
             )
-            cache_service.set_cached_url(short_code, original_url, cache_ttl)
+            cache_service.set_cached_url(
+                short_code,
+                original_url,
+                cache_ttl,
+                expires_at=expires_at,
+            )
             logger.info(
                 "Created short URL %s -> %s",
                 short_code,
@@ -65,17 +72,25 @@ def create_short_url(
 
 def resolve_short_url(short_code: str) -> Tuple[str, bool]:
     """
-    Resolve a short code to its destination URL via Redis cache-aside + PostgreSQL.
+    Resolve a short code via Redis cache-aside (positive + bounded negative) + PostgreSQL.
     Returns (original_url, cache_hit). Raises ShortLinkNotFoundError if missing or expired.
     """
-    cached_url = cache_service.get_cached_url(short_code)
-    if cached_url:
-        logger.info("CACHE HIT: %s -> %s", short_code, sanitize_url_for_log(cached_url))
-        return cached_url, True
+    entry = cache_service.get_cache_entry(short_code)
+    if entry.hit:
+        if entry.is_negative:
+            logger.info("NEGATIVE CACHE HIT: %s", short_code)
+            raise ShortLinkNotFoundError()
+        if entry.expires_at_ts is not None and time.time() >= entry.expires_at_ts:
+            logger.info("Cached short code %s has reached expiration boundary.", short_code)
+            raise ShortLinkNotFoundError()
+        if entry.url:
+            logger.info("CACHE HIT: %s -> %s", short_code, sanitize_url_for_log(entry.url))
+            return entry.url, True
 
     logger.info("CACHE MISS: %s. Querying PostgreSQL...", short_code)
     row = url_repository.get_url_by_short_code(short_code)
     if not row:
+        cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
         raise ShortLinkNotFoundError()
 
     original_url, expires_at = row
@@ -83,11 +98,18 @@ def resolve_short_url(short_code: str) -> Tuple[str, bool]:
         now_utc = datetime.now(timezone.utc)
         if now_utc >= expires_at:
             logger.info("Short code %s has expired.", short_code)
+            cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
             raise ShortLinkNotFoundError()
-        remaining_seconds = int((expires_at - now_utc).total_seconds())
-        cache_ttl = max(1, min(remaining_seconds, settings.DEFAULT_CACHE_TTL_SECONDS))
+        remaining_floor = math.floor((expires_at - now_utc).total_seconds())
+        cache_ttl = min(remaining_floor, settings.DEFAULT_CACHE_TTL_SECONDS)
     else:
         cache_ttl = settings.DEFAULT_CACHE_TTL_SECONDS
 
-    cache_service.set_cached_url(short_code, original_url, cache_ttl)
+    if cache_ttl >= 1:
+        cache_service.set_cached_url(
+            short_code,
+            original_url,
+            cache_ttl,
+            expires_at=expires_at,
+        )
     return original_url, False
