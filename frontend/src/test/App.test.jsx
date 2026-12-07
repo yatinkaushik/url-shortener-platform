@@ -1,9 +1,10 @@
 import React from "react";
+import zlib from "node:zlib";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import jsQR from "jsqr";
-import QRCode from "qrcode";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as urlApi from "../api/urlShortenerApi";
 import App from "../App";
 import { HISTORY_ENABLED_KEY, HISTORY_STORAGE_KEY } from "../hooks/useLinkHistory";
 import { serializeHistoryToCsv, serializeHistoryToJson } from "../utils/exportHistory";
@@ -19,6 +20,13 @@ function mockJsonResponse(status, body) {
 
 describe("URL Shortener Frontend", () => {
   beforeEach(() => {
+    window.history.pushState({}, "", "/");
+    vi.spyOn(urlApi, "fetchAuthStatus").mockResolvedValue({
+      authenticated: false,
+      user: null,
+      csrf_token: "a.1.sig",
+      auth_mode: "local_dev",
+    });
     vi.spyOn(qrGenerator, "generateQrAssets").mockImplementation(async (shortUrl) => ({
       pngDataUrl: `data:image/png;base64,${btoa(shortUrl)}`,
       svgString: `<svg xmlns="http://www.w3.org/2000/svg"><text>${shortUrl}</text></svg>`,
@@ -185,41 +193,69 @@ describe("URL Shortener Frontend", () => {
     expect(await screen.findByText(/Could not copy to clipboard automatically/i)).toBeInTheDocument();
   });
 
-  it("generates real scannable QR codes matching the exact short URL", async () => {
-    // Restore real generator and decode the generated pixel matrix with jsQR
+  it("generates real scannable PNG and SVG QR codes matching the exact short URL via generateQrAssets", async () => {
     vi.restoreAllMocks();
     const targetUrl = "http://localhost:8081/qr-real";
-    const qrMatrix = QRCode.create(targetUrl, { errorCorrectionLevel: "M" });
-    const modules = qrMatrix.modules;
-    const size = modules.size;
-    const scale = 4;
-    const margin = 4;
-    const dim = (size + margin * 2) * scale;
-    const rgba = new Uint8ClampedArray(dim * dim * 4);
-    rgba.fill(255);
-    for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) {
-        const dark = modules.get(r, c);
-        if (dark) {
-          for (let dy = 0; dy < scale; dy++) {
-            for (let dx = 0; dx < scale; dx++) {
-              const py = (r + margin) * scale + dy;
-              const px = (c + margin) * scale + dx;
-              const idx = (py * dim + px) * 4;
-              rgba[idx] = 15;
-              rgba[idx + 1] = 23;
-              rgba[idx + 2] = 42;
-            }
-          }
+    const assets = await qrGenerator.generateQrAssets(targetUrl);
+
+    expect(assets.pngDataUrl.startsWith("data:image/png;base64,")).toBe(true);
+    expect(assets.svgString).toContain("<svg");
+    expect(assets.svgString).not.toMatch(/<script/i);
+
+    // Independently decode the actual PNG produced by generateQrAssets into RGBA pixels
+    const pngBuf = Buffer.from(assets.pngDataUrl.split(",")[1], "base64");
+    expect(pngBuf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true);
+
+    let offset = 8;
+    let width = 0;
+    let height = 0;
+    const idatChunks = [];
+    while (offset < pngBuf.length) {
+      const length = pngBuf.readUInt32BE(offset);
+      const chunkType = pngBuf.subarray(offset + 4, offset + 8).toString("ascii");
+      const chunkData = pngBuf.subarray(offset + 8, offset + 8 + length);
+      if (chunkType === "IHDR") {
+        width = chunkData.readUInt32BE(0);
+        height = chunkData.readUInt32BE(4);
+        expect(chunkData[8]).toBe(8);
+        expect(chunkData[9]).toBe(6); // 8-bit RGBA
+      } else if (chunkType === "IDAT") {
+        idatChunks.push(chunkData);
+      } else if (chunkType === "IEND") {
+        break;
+      }
+      offset += 12 + length;
+    }
+
+    const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+    const stride = width * 4;
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const filterType = raw[y * (stride + 1)];
+      const rowStart = y * (stride + 1) + 1;
+      for (let x = 0; x < stride; x++) {
+        const val = raw[rowStart + x];
+        const a = x >= 4 ? rgba[y * stride + x - 4] : 0;
+        const b = y > 0 ? rgba[(y - 1) * stride + x] : 0;
+        const c = x >= 4 && y > 0 ? rgba[(y - 1) * stride + x - 4] : 0;
+        let recon = val;
+        if (filterType === 1) recon = (val + a) & 0xff;
+        else if (filterType === 2) recon = (val + b) & 0xff;
+        else if (filterType === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+        else if (filterType === 4) {
+          const p = a + b - c;
+          const pa = Math.abs(p - a);
+          const pb = Math.abs(p - b);
+          const pc = Math.abs(p - c);
+          const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+          recon = (val + pr) & 0xff;
         }
+        rgba[y * stride + x] = recon;
       }
     }
-    const decoded = jsQR(rgba, dim, dim);
-    expect(decoded?.data).toBe(targetUrl);
 
-    const svg = await QRCode.toString(targetUrl, { type: "svg", errorCorrectionLevel: "M", margin: 4 });
-    expect(svg).toContain("<svg");
-    expect(svg).not.toMatch(/<script/i);
+    const decoded = jsQR(rgba, width, height);
+    expect(decoded?.data).toBe(targetUrl);
   });
 
   it("persists, deduplicates, caps at 100 entries, recovers malformed storage, shows expired status, and supports removal/clearing/disabling", async () => {

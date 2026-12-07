@@ -6,6 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.health import router as health_router
 from app.api.redirect import router as redirect_router
+from app.api.v1.auth import router as auth_v1_router
+from app.api.v1.links import router as links_v1_router
 from app.api.v1.urls import router as urls_v1_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
@@ -53,11 +55,13 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token"],
     )
 
     application.include_router(health_router)
+    application.include_router(auth_v1_router)
+    application.include_router(links_v1_router)
     application.include_router(urls_v1_router)
     application.include_router(redirect_router)
     return application

@@ -13,7 +13,7 @@ from app.core.config import Settings, settings
 from app.core.logging import hash_ip_for_log, sanitize_log_value
 from app.core.rate_limiter import _RATE_LIMIT_LUA, extract_client_ip
 from app.core.url_validator import validate_destination_url
-from app.db.connection import get_db_connection, redis_client
+from app.db.connection import get_db_connection, rate_limit_redis_client, redis_client
 from app.main import create_app
 from app.services import cache as cache_service
 from app.services import shortener as shortener_service
@@ -117,33 +117,33 @@ def test_atomic_rate_limit_concurrency_scopes_and_ttl_recovery():
     test_ip = "198.51.100.77"
     shorten_key = f"ratelimit:shorten:{test_ip}"
     redirect_key = f"ratelimit:redirect:{test_ip}"
-    redis_client.delete(shorten_key, redirect_key)
+    rate_limit_redis_client.delete(shorten_key, redirect_key)
 
     # 1. Missing TTL recovery: simulate legacy key with TTL = -1
-    redis_client.set(shorten_key, "9")
-    assert redis_client.ttl(shorten_key) == -1
-    res = redis_client.eval(_RATE_LIMIT_LUA, 1, shorten_key, 60)
+    rate_limit_redis_client.set(shorten_key, "9")
+    assert rate_limit_redis_client.ttl(shorten_key) == -1
+    res = rate_limit_redis_client.eval(_RATE_LIMIT_LUA, 1, shorten_key, 60)
     assert int(res[0]) == 10 and int(res[1]) > 0
-    assert redis_client.ttl(shorten_key) > 0
+    assert rate_limit_redis_client.ttl(shorten_key) > 0
 
     # 2. Separate scopes: shorten exhaustion does not block redirect
-    res_over = redis_client.eval(_RATE_LIMIT_LUA, 1, shorten_key, 60)
+    res_over = rate_limit_redis_client.eval(_RATE_LIMIT_LUA, 1, shorten_key, 60)
     assert int(res_over[0]) == 11
-    res_redir = redis_client.eval(_RATE_LIMIT_LUA, 1, redirect_key, 60)
+    res_redir = rate_limit_redis_client.eval(_RATE_LIMIT_LUA, 1, redirect_key, 60)
     assert int(res_redir[0]) == 1
 
     # 3. Concurrent atomic increments
     conc_key = "ratelimit:shorten:198.51.100.88"
-    redis_client.delete(conc_key)
+    rate_limit_redis_client.delete(conc_key)
 
     def hit_once(_):
-        return int(redis_client.eval(_RATE_LIMIT_LUA, 1, conc_key, 60)[0])
+        return int(rate_limit_redis_client.eval(_RATE_LIMIT_LUA, 1, conc_key, 60)[0])
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         counts = sorted(pool.map(hit_once, range(20)))
     assert counts == list(range(1, 21))
-    assert redis_client.ttl(conc_key) > 0
-    redis_client.delete(shorten_key, redirect_key, conc_key)
+    assert rate_limit_redis_client.ttl(conc_key) > 0
+    rate_limit_redis_client.delete(shorten_key, redirect_key, conc_key)
 
 
 @pytest.mark.integration
@@ -154,7 +154,7 @@ async def test_redirect_rate_limit_cannot_be_bypassed_by_changing_short_codes(mo
 
     test_ip = "198.51.100.99"
     key = f"ratelimit:redirect:{test_ip}"
-    redis_client.delete(key)
+    rate_limit_redis_client.delete(key)
     monkeypatch.setattr(rl_mod, "extract_client_ip", lambda _req: test_ip)
     monkeypatch.setattr(redirect_mod.settings, "RATE_LIMIT_REDIRECT_LIMIT", 3)
     # Recreate router/test with custom low limit via dependency test
@@ -166,7 +166,7 @@ async def test_redirect_rate_limit_cannot_be_bypassed_by_changing_short_codes(mo
     )
 
     # Override rate_limit threshold cleanly by calling rate_limit directly or setting counter near 120
-    redis_client.set(key, "118", ex=30)
+    rate_limit_redis_client.set(key, "118", ex=30)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_local), base_url="http://test") as ac:
         r1 = await ac.get("/CodeAa1", follow_redirects=False)
         r2 = await ac.get("/CodeBb2", follow_redirects=False)
@@ -175,7 +175,7 @@ async def test_redirect_rate_limit_cannot_be_bypassed_by_changing_short_codes(mo
     assert r2.status_code == 302
     assert r3.status_code == 429
     assert 1 <= int(r3.headers["retry-after"]) <= 60
-    redis_client.delete(key)
+    rate_limit_redis_client.delete(key)
 
 
 @pytest.mark.anyio
@@ -186,7 +186,7 @@ async def test_redis_outage_fails_closed_for_shorten_and_open_for_redirect(monke
     broken.eval.side_effect = ConnectionError("redis down")
     broken.get.side_effect = ConnectionError("redis down")
     broken.set.side_effect = ConnectionError("redis down")
-    monkeypatch.setattr(rl_mod, "redis_client", broken)
+    monkeypatch.setattr(rl_mod, "rate_limit_redis_client", broken)
     monkeypatch.setattr(cache_service, "redis_client", broken)
     monkeypatch.setattr(
         shortener_service.url_repository,

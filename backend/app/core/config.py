@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     DB_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, ge=1, le=60)
 
     REDIS_URL: str = Field(..., repr=False)
+    RATE_LIMIT_REDIS_URL: Optional[str] = Field(default=None, repr=False)
     REDIS_SOCKET_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0.0, le=30.0)
 
     SHORT_BASE_URL: str = "http://localhost:8081"
@@ -48,10 +49,44 @@ class Settings(BaseSettings):
         "127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
     )
 
+    # Password hashing (OWASP Argon2id interactive baseline, bounded for container RAM)
+    ARGON2_TIME_COST: int = Field(default=2, ge=1, le=10)
+    ARGON2_MEMORY_COST_KIB: int = Field(default=19456, ge=4096, le=262144)
+    ARGON2_PARALLELISM: int = Field(default=1, ge=1, le=8)
+    PASSWORD_MIN_LENGTH: int = Field(default=12, ge=12, le=128)
+    PASSWORD_MAX_LENGTH: int = Field(default=128, ge=32, le=256)
+
+    # Session, cookie, and CSRF security settings
+    CSRF_SECRET_KEY: str = Field(
+        default="dev-local-csrf-key-change-me-in-production-32bytes",
+        repr=False,
+    )
+    CSRF_TOKEN_TTL_SECONDS: int = Field(default=43200, ge=60, le=604800)
+    SESSION_COOKIE_NAME: str = "url_shortener_session"
+    PRE_CSRF_COOKIE_NAME: str = "url_shortener_pre_csrf"
+    SESSION_IDLE_TTL_SECONDS: int = Field(default=7 * 24 * 3600, ge=60, le=30 * 24 * 3600)
+    SESSION_ABSOLUTE_TTL_SECONDS: int = Field(default=30 * 24 * 3600, ge=300, le=90 * 24 * 3600)
+    SESSION_SLIDING_REFRESH_SECONDS: int = Field(default=300, ge=10, le=86400)
+    MAX_SESSIONS_PER_USER: int = Field(default=10, ge=1, le=50)
+    COOKIE_SECURE: Optional[bool] = None
+    COOKIE_SAMESITE: Literal["lax", "strict"] = "lax"
+
     RATE_LIMIT_SHORTEN_LIMIT: int = Field(default=10, ge=1, le=10_000)
     RATE_LIMIT_SHORTEN_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
     RATE_LIMIT_REDIRECT_LIMIT: int = Field(default=120, ge=1, le=100_000)
     RATE_LIMIT_REDIRECT_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
+    RATE_LIMIT_AUTH_REGISTER_LIMIT: int = Field(default=5, ge=1, le=1000)
+    RATE_LIMIT_AUTH_REGISTER_WINDOW_SECONDS: int = Field(default=300, ge=1, le=86_400)
+    RATE_LIMIT_AUTH_LOGIN_LIMIT: int = Field(default=10, ge=1, le=1000)
+    RATE_LIMIT_AUTH_LOGIN_WINDOW_SECONDS: int = Field(default=300, ge=1, le=86_400)
+    RATE_LIMIT_AUTH_ACCOUNT_LIMIT: int = Field(default=10, ge=1, le=1000)
+    RATE_LIMIT_AUTH_ACCOUNT_WINDOW_SECONDS: int = Field(default=300, ge=1, le=86_400)
+    RATE_LIMIT_AUTH_PASSWORD_LIMIT: int = Field(default=5, ge=1, le=1000)
+    RATE_LIMIT_AUTH_PASSWORD_WINDOW_SECONDS: int = Field(default=300, ge=1, le=86_400)
+    RATE_LIMIT_AUTH_SESSIONS_LIMIT: int = Field(default=30, ge=1, le=1000)
+    RATE_LIMIT_AUTH_SESSIONS_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
+    RATE_LIMIT_LINKS_MANAGE_LIMIT: int = Field(default=60, ge=1, le=10_000)
+    RATE_LIMIT_LINKS_MANAGE_WINDOW_SECONDS: int = Field(default=60, ge=1, le=86_400)
 
     DEFAULT_CACHE_TTL_SECONDS: int = Field(default=7 * 24 * 60 * 60, ge=60)
     CACHE_NEGATIVE_TTL_SECONDS: int = Field(default=30, ge=1, le=3600)
@@ -71,12 +106,14 @@ class Settings(BaseSettings):
             raise ValueError("SHORT_BASE_URL must be a valid HTTP or HTTPS URL.")
         return value.strip().rstrip("/")
 
-    @field_validator("REDIS_URL")
+    @field_validator("REDIS_URL", "RATE_LIMIT_REDIS_URL")
     @classmethod
-    def validate_redis_url(cls, value: str) -> str:
+    def validate_redis_url(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
         parsed = urlparse(value.strip())
         if parsed.scheme not in {"redis", "rediss"} or not parsed.netloc:
-            raise ValueError("REDIS_URL must use redis:// or rediss:// scheme with a host.")
+            raise ValueError("Redis URL must use redis:// or rediss:// scheme with a host.")
         return value.strip()
 
     @field_validator("TRUSTED_PROXY_CIDRS")
@@ -117,7 +154,41 @@ class Settings(BaseSettings):
             parsed_db = urlparse(self.DATABASE_URL.strip())
             if parsed_db.scheme not in {"postgresql", "postgres"} or not parsed_db.hostname:
                 raise ValueError("DATABASE_URL must be a valid postgresql:// URI.")
+        if self.SESSION_IDLE_TTL_SECONDS > self.SESSION_ABSOLUTE_TTL_SECONDS:
+            raise ValueError("SESSION_IDLE_TTL_SECONDS cannot exceed SESSION_ABSOLUTE_TTL_SECONDS.")
+        if self.PASSWORD_MIN_LENGTH > self.PASSWORD_MAX_LENGTH:
+            raise ValueError("PASSWORD_MIN_LENGTH cannot exceed PASSWORD_MAX_LENGTH.")
+        if self.is_production:
+            if (
+                not self.CSRF_SECRET_KEY
+                or len(self.CSRF_SECRET_KEY) < 32
+                or "change-me" in self.CSRF_SECRET_KEY
+            ):
+                raise ValueError(
+                    "CSRF_SECRET_KEY must be set to a unique secret of at least 32 characters in production."
+                )
+            if self.COOKIE_SECURE is False:
+                raise ValueError("COOKIE_SECURE cannot be false in production.")
         return self
+
+    @property
+    def effective_rate_limit_redis_url(self) -> str:
+        return self.RATE_LIMIT_REDIS_URL or self.REDIS_URL
+
+    @property
+    def effective_cookie_secure(self) -> bool:
+        if self.COOKIE_SECURE is not None:
+            return self.COOKIE_SECURE
+        return self.is_production or self.SHORT_BASE_URL.startswith("https://")
+
+    @property
+    def allowed_origins_set(self) -> set[str]:
+        origins = {self.SHORT_BASE_URL}
+        for raw in self.cors_origins_list:
+            parsed = urlparse(raw)
+            if parsed.scheme and parsed.netloc:
+                origins.add(f"{parsed.scheme}://{parsed.netloc}")
+        return origins
 
     @property
     def cors_origins_list(self) -> List[str]:

@@ -3,13 +3,16 @@ import { Link2 } from "lucide-react";
 import {
   ALIAS_MAX_LENGTH,
   MAX_EXPIRATION_MINUTES,
+  MAX_TITLE_LENGTH,
   validateCustomAliasInput,
   validateCustomExpirationInput,
   validateDestinationUrlInput,
+  validateTitleInput,
 } from "../utils/validation";
 
-export default function ShortenForm({ loading, onShorten }) {
+export default function ShortenForm({ loading, showTitle = false, onShorten }) {
   const [url, setUrl] = useState("");
+  const [title, setTitle] = useState("");
   const [customAlias, setCustomAlias] = useState("");
   const [expiryPreset, setExpiryPreset] = useState("");
   const [customMinutes, setCustomMinutes] = useState("");
@@ -23,6 +26,14 @@ export default function ShortenForm({ loading, onShorten }) {
     if (urlErr) {
       setValidationError(urlErr);
       return;
+    }
+
+    if (showTitle) {
+      const titleErr = validateTitleInput(title);
+      if (titleErr) {
+        setValidationError(titleErr);
+        return;
+      }
     }
 
     const aliasErr = validateCustomAliasInput(customAlias);
@@ -47,10 +58,12 @@ export default function ShortenForm({ loading, onShorten }) {
       url: url.trim(),
       expiresInMinutes,
       customAlias: customAlias || undefined,
+      title: showTitle && title.trim() ? title.trim() : undefined,
     });
 
     if (ok) {
       setUrl("");
+      setTitle("");
       setCustomAlias("");
       setExpiryPreset("");
       setCustomMinutes("");
@@ -73,6 +86,23 @@ export default function ShortenForm({ loading, onShorten }) {
           required
         />
       </div>
+
+      {showTitle && (
+        <div className="form-group">
+          <label htmlFor="link-title">
+            Link Title <span className="label-optional">(optional)</span>
+          </label>
+          <input
+            id="link-title"
+            type="text"
+            placeholder="e.g. Documentation Homepage"
+            maxLength={MAX_TITLE_LENGTH}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            disabled={loading}
+          />
+        </div>
+      )}
 
       <div className="form-row">
         <div className="form-group">

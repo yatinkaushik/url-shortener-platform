@@ -1,7 +1,9 @@
 """Reusable browser verification for primary gateway (read-only) and isolated test stack (E2E)."""
 
+import json
 import os
 import re
+import subprocess
 import uuid
 from playwright.sync_api import sync_playwright
 
@@ -58,6 +60,15 @@ def verify_primary_readonly(browser):
     mobile = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
     assert mobile["sw"] <= mobile["vw"], mobile
 
+    # Direct SPA routes work cleanly on primary (read-only)
+    for route, heading_re in [("/login", "Sign In"), ("/register", "Create Account")]:
+        r_spa = page.goto(f"{PRIMARY_URL}{route}", wait_until="networkidle")
+        assert r_spa.status == 200, (route, r_spa.status)
+        assert page.locator("h1").inner_text().strip() == heading_re
+    r_dash = page.goto(f"{PRIMARY_URL}/dashboard", wait_until="networkidle")
+    assert r_dash.status == 200
+    assert page.locator("h1").inner_text().strip() == "Sign In"
+
     assert not console_errs and not page_errs and not failed_reqs, (console_errs, page_errs, failed_reqs)
     print(f"PRIMARY {PRIMARY_URL} (read-only) PASS:", {"title": title, "health": health["body"], "layout": layout, "mobile": mobile})
     ctx.close()
@@ -109,11 +120,12 @@ def verify_isolated_e2e(browser):
     assert redirect_resp.status == 302, redirect_resp.status
     assert redirect_resp.headers.get("location") == "https://example.com/playwright-e2e-test", redirect_resp.headers
 
-    # Phase 4: Verify client-side QR code image renders & PNG/SVG downloads exist
+    # Phase 4: Verify client-side QR code image renders & independently decodes to short_url
     page.wait_for_selector("img.qr-image")
     qr_info = page.evaluate("""() => {
         const img = document.querySelector('img.qr-image');
         return {
+            src: img ? img.src : '',
             srcPrefix: img ? img.src.slice(0, 22) : '',
             complete: img ? img.complete : false,
             w: img ? img.naturalWidth : 0,
@@ -122,6 +134,53 @@ def verify_isolated_e2e(browser):
     }""")
     assert qr_info["complete"] and qr_info["w"] >= 180 and qr_info["w"] == qr_info["h"], qr_info
     assert qr_info["srcPrefix"] == "data:image/png;base64,", qr_info
+
+    # Verify strict CSP on gateway response
+    csp_hdr = resp.headers.get("content-security-policy", "")
+    assert "img-src 'self' data: blob:" in csp_hdr and "'unsafe-inline'" not in csp_hdr and "'unsafe-eval'" not in csp_hdr, csp_hdr
+
+    # Decode the actual rendered PNG pixels via jsQR cleanly from Node without weakening page CSP
+    decoded_qr = subprocess.check_output(
+        [
+            "node",
+            "-e",
+            """
+const fs = require('fs'), zlib = require('zlib');
+const jsQR = require('./frontend/node_modules/jsqr');
+const dataUrl = process.env.QR_SRC;
+const buf = Buffer.from(dataUrl.split(',')[1], 'base64');
+let off = 8, w = 0, h = 0, idat = [];
+while (off < buf.length) {
+  const len = buf.readUInt32BE(off), typ = buf.subarray(off + 4, off + 8).toString('ascii');
+  const d = buf.subarray(off + 8, off + 8 + len);
+  if (typ === 'IHDR') { w = d.readUInt32BE(0); h = d.readUInt32BE(4); }
+  else if (typ === 'IDAT') idat.push(d);
+  else if (typ === 'IEND') break;
+  off += 12 + len;
+}
+const raw = zlib.inflateSync(Buffer.concat(idat)), stride = w * 4;
+const rgba = new Uint8ClampedArray(w * h * 4);
+for (let y = 0; y < h; y++) {
+  const ft = raw[y * (stride + 1)], rs = y * (stride + 1) + 1;
+  for (let x = 0; x < stride; x++) {
+    const v = raw[rs + x], a = x >= 4 ? rgba[y * stride + x - 4] : 0;
+    const b = y > 0 ? rgba[(y - 1) * stride + x] : 0, c = (x >= 4 && y > 0) ? rgba[(y - 1) * stride + x - 4] : 0;
+    let r = v;
+    if (ft === 1) r = (v + a) & 255;
+    else if (ft === 2) r = (v + b) & 255;
+    else if (ft === 3) r = (v + ((a + b) >> 1)) & 255;
+    else if (ft === 4) { const p = a + b - c; r = (v + (Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c) ? a : (Math.abs(p - b) <= Math.abs(p - c) ? b : c))) & 255; }
+    rgba[y * stride + x] = r;
+  }
+}
+const out = jsQR(rgba, w, h);
+console.log(out ? out.data : '');
+            """,
+        ],
+        env={**os.environ, "QR_SRC": qr_info["src"]},
+        text=True,
+    ).strip()
+    assert decoded_qr == short_url, (decoded_qr, short_url)
     png_dl = page.locator("a:has-text('Download PNG')").get_attribute("download")
     assert png_dl and png_dl.endswith("-qr.png"), png_dl
 
@@ -184,6 +243,125 @@ def verify_isolated_e2e(browser):
     assert page.locator(".history-list .history-item").count() == 0
     page.check("#history-enabled-toggle")
 
+    # Phase 5 E2E: Account A registration, session restore, owned link CRUD, cross-account isolation, password change & logout
+    acct_a_email = f"pw.a.{uuid.uuid4().hex[:6]}@example.com"
+    acct_b_email = f"pw.b.{uuid.uuid4().hex[:6]}@example.com"
+    pwd_a1 = "PlaywrightPass-2026-One!"
+    pwd_a2 = "PlaywrightPass-2026-Two!"
+    owned_alias = f"pwown-{uuid.uuid4().hex[:6]}"
+
+    page.click("nav a:has-text('Register')")
+    page.wait_for_selector("#register-heading")
+    page.fill("#register-email", acct_a_email)
+    page.fill("#register-password", pwd_a1)
+    page.fill("#register-confirm-password", pwd_a1)
+    with page.expect_response(lambda r: "/api/v1/auth/register" in r.url) as reg_a_resp:
+        page.click("button.submit-btn")
+    assert reg_a_resp.value.status == 201
+    page.wait_for_selector("#dashboard-heading")
+
+    # Reload persists session on /dashboard and keeps localStorage guest history separate
+    page.reload(wait_until="networkidle")
+    page.wait_for_selector("#dashboard-heading")
+
+    # Create owned link with custom alias + title inside dashboard
+    page.click("button:has-text('New Link')")
+    page.fill("#url", "https://example.com/pw-owned-v1")
+    page.fill("#link-title", "PW Owned Title")
+    page.fill("#custom-alias", owned_alias)
+    with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as own_create:
+        page.click("button.submit-btn")
+    assert own_create.value.status == 201
+    page.wait_for_selector(f"text={ISOLATED_URL}/{owned_alias}")
+
+    # Edit destination & expiration -> verify redirect immediately serves updated destination
+    item_li = page.locator("ul[aria-label='Owned short links'] li", has_text=owned_alias)
+    item_li.locator("button:has-text('Edit')").click()
+    item_li.locator(f"#edit-url-{owned_alias}").fill("https://example.com/pw-owned-v2")
+    item_li.locator(f"#edit-expiry-{owned_alias}").select_option("60")
+    item_li.locator("button:has-text('Save changes')").click()
+    page.wait_for_selector("text=https://example.com/pw-owned-v2")
+    r_v2 = ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0)
+    assert r_v2.status == 302 and r_v2.headers.get("location") == "https://example.com/pw-owned-v2"
+
+    # Deactivate -> redirect 404 -> Reactivate -> redirect 302
+    item_li.locator("button:has-text('Deactivate')").click()
+    item_li.locator("span.badge-deactivated").wait_for()
+    assert ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0).status == 404
+
+    item_li.locator("button:has-text('Reactivate')").click()
+    item_li.locator("span.badge-permanent, span.badge-expiring").first.wait_for()
+    r_react = ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0)
+    assert r_react.status == 302 and r_react.headers.get("location") == "https://example.com/pw-owned-v2"
+
+    # Account B in isolated context cannot see or mutate Account A's link
+    ctx_b = browser.new_context(viewport={"width": 1280, "height": 800})
+    page_b = ctx_b.new_page()
+    page_b.goto(f"{ISOLATED_URL}/register", wait_until="networkidle")
+    page_b.fill("#register-email", acct_b_email)
+    page_b.fill("#register-password", pwd_a1)
+    page_b.fill("#register-confirm-password", pwd_a1)
+    with page_b.expect_response(lambda r: "/api/v1/auth/register" in r.url) as reg_b_resp:
+        page_b.click("button.submit-btn")
+    assert reg_b_resp.value.status == 201
+    page_b.wait_for_selector("#dashboard-heading")
+    assert page_b.locator("ul[aria-label='Owned short links'] li").count() == 0
+    assert ctx_b.request.get(f"{ISOLATED_URL}/api/v1/links/{owned_alias}").status == 404
+    ctx_b.close()
+
+    # Delete owned link and verify deleted alias cannot be reclaimed (409)
+    item_li.locator("button:has-text('Delete')").click()
+    item_li.locator("button:has-text('Confirm delete')").click()
+    item_li.wait_for(state="detached")
+    assert ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0).status == 404
+
+    # Check browser-local history on `/` stayed empty/separate (paused -> empty)
+    page.click("nav a:has-text('Shorten')")
+    page.wait_for_selector("#url")
+    assert page.locator(".history-list .history-item").count() == 0
+
+    # Verify duplicate alias reclamation returns 409 conflict banner
+    page.fill("#url", "https://example.com/reclaim-test")
+    page.fill("#custom-alias", owned_alias)
+    with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as reclaim_resp:
+        page.click("button.submit-btn")
+    assert reclaim_resp.value.status == 409
+    page.wait_for_selector(".error-banner")
+    assert "already in use" in page.locator(".error-banner").inner_text().lower()
+    page.wait_for_timeout(150)
+    console_errs = [c for c in console_errs if "409 (Conflict)" not in c]
+
+    # Open 2nd Account A session (ctx_a2), change password in ctx, verify ctx_a2 old session is revoked
+    ctx_a2 = browser.new_context(viewport={"width": 1280, "height": 800})
+    page_a2 = ctx_a2.new_page()
+    page_a2.goto(f"{ISOLATED_URL}/login", wait_until="networkidle")
+    page_a2.fill("#login-email", acct_a_email)
+    page_a2.fill("#login-password", pwd_a1)
+    with page_a2.expect_response(lambda r: "/api/v1/auth/login" in r.url) as login_a2:
+        page_a2.click("button.submit-btn")
+    assert login_a2.value.status == 200
+    page_a2.wait_for_selector("#dashboard-heading")
+
+    page.click("nav a:has-text('Account')")
+    page.wait_for_selector("#account-heading")
+    page.fill("#current-password", pwd_a1)
+    page.fill("#new-password", pwd_a2)
+    page.fill("#confirm-new-password", pwd_a2)
+    with page.expect_response(lambda r: "/api/v1/auth/change-password" in r.url) as chg_resp:
+        page.click("button:has-text('Update Password')")
+    assert chg_resp.value.status == 200
+    page.wait_for_selector(".success-banner")
+
+    # Old session ctx_a2 must now be revoked (401 -> redirected to login)
+    assert ctx_a2.request.get(f"{ISOLATED_URL}/api/v1/links").status == 401
+    ctx_a2.close()
+
+    # Logout invalidates session
+    page.click("nav button:has-text('Log out')")
+    page.wait_for_selector("h1:has-text('URL Shortener')")
+    page.goto(f"{ISOLATED_URL}/dashboard", wait_until="networkidle")
+    page.wait_for_selector("#login-heading")
+
     page.set_viewport_size({"width": 375, "height": 812})
     mobile = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
     assert mobile["sw"] <= mobile["vw"], mobile
@@ -193,9 +371,11 @@ def verify_isolated_e2e(browser):
         "api_url": api_resp.url,
         "short_url": short_url,
         "custom_short_url": custom_short_url,
+        "qr_decoded": decoded_qr == short_url,
         "qr_size": f"{qr_info['w']}x{qr_info['h']}",
         "clipboard_match": clip_val == short_url,
         "visit_redirect_status": redirect_resp.status,
+        "owned_alias": owned_alias,
         "mobile": mobile,
     })
     ctx.close()

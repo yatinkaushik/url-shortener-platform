@@ -26,6 +26,13 @@ redis_client = redis.Redis.from_url(
     socket_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
 )
 
+rate_limit_redis_client = redis.Redis.from_url(
+    settings.effective_rate_limit_redis_url,
+    decode_responses=True,
+    socket_connect_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+    socket_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+)
+
 
 def open_db_pool() -> None:
     """Open the PostgreSQL connection pool and verify initial connectivity."""
@@ -38,10 +45,11 @@ def close_resources() -> None:
         db_pool.close()
     except Exception as exc:
         logger.warning("Error closing database pool: %s", type(exc).__name__)
-    try:
-        redis_client.close()
-    except Exception as exc:
-        logger.warning("Error closing Redis client: %s", type(exc).__name__)
+    for label, client in (("cache", redis_client), ("rate-limit", rate_limit_redis_client)):
+        try:
+            client.close()
+        except Exception as exc:
+            logger.warning("Error closing %s Redis client: %s", label, type(exc).__name__)
 
 
 @contextmanager

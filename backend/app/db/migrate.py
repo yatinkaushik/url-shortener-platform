@@ -217,11 +217,65 @@ def ensure_runtime_role_privileges(
                 sql.SQL("GRANT SELECT, INSERT ON TABLE public.urls TO {};").format(role_ident)
             )
             cursor.execute(
+                sql.SQL("REVOKE DELETE ON TABLE public.urls FROM {};").format(role_ident)
+            )
+            cursor.execute(
                 sql.SQL("GRANT USAGE, SELECT ON SEQUENCE public.urls_id_seq TO {};").format(role_ident)
             )
             cursor.execute(
                 sql.SQL("GRANT SELECT ON TABLE public.schema_migrations TO {};").format(role_ident)
             )
+
+            cursor.execute(
+                """
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'urls' AND column_name = 'deleted_at';
+                """
+            )
+            if cursor.fetchone() is not None:
+                cursor.execute(
+                    sql.SQL("REVOKE UPDATE ON TABLE public.urls FROM {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL(
+                        "GRANT UPDATE (original_url, title, expires_at, updated_at, deactivated_at, deleted_at) "
+                        "ON TABLE public.urls TO {};"
+                    ).format(role_ident)
+                )
+
+            cursor.execute("SELECT to_regclass('public.users'), to_regclass('public.user_sessions');")
+            users_tbl, sessions_tbl = cursor.fetchone()
+            if users_tbl is not None:
+                cursor.execute(
+                    sql.SQL("GRANT SELECT, INSERT ON TABLE public.users TO {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL("REVOKE UPDATE, DELETE ON TABLE public.users FROM {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL(
+                        "GRANT UPDATE (email, password_hash, updated_at, password_changed_at) "
+                        "ON TABLE public.users TO {};"
+                    ).format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL("GRANT USAGE, SELECT ON SEQUENCE public.users_id_seq TO {};").format(role_ident)
+                )
+
+            if sessions_tbl is not None:
+                cursor.execute(
+                    sql.SQL("GRANT SELECT, INSERT, DELETE ON TABLE public.user_sessions TO {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL("REVOKE UPDATE ON TABLE public.user_sessions FROM {};").format(role_ident)
+                )
+                cursor.execute(
+                    sql.SQL(
+                        "GRANT UPDATE (last_seen_at, idle_expires_at, revoked_at) "
+                        "ON TABLE public.user_sessions TO {};"
+                    ).format(role_ident)
+                )
     logger.info("Ensured least-privilege grants for runtime role '%s'.", role_name)
 
 

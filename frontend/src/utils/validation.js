@@ -2,8 +2,12 @@ export const ALIAS_MIN_LENGTH = 3;
 export const ALIAS_MAX_LENGTH = 32;
 export const MAX_DESTINATION_URL_LENGTH = 2048;
 export const MAX_EXPIRATION_MINUTES = 525600; // 1 year
+export const MAX_TITLE_LENGTH = 120;
+export const MIN_PASSWORD_LENGTH = 12;
+export const MAX_PASSWORD_LENGTH = 128;
 
 const ALIAS_REGEX = /^[0-9a-zA-Z][0-9a-zA-Z_-]{1,30}[0-9a-zA-Z]$/;
+const EMAIL_REGEX = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
 
 export const RESERVED_ALIASES = new Set([
   "api",
@@ -111,4 +115,49 @@ export function isLinkExpired(expiresAt, nowMs = Date.now()) {
   const ts = new Date(expiresAt).getTime();
   if (Number.isNaN(ts)) return false;
   return ts <= nowMs;
+}
+
+export function validateEmailInput(rawEmail) {
+  const normalized = (rawEmail || "").trim().toLowerCase();
+  if (!normalized || normalized.length < 3 || normalized.length > 254) {
+    return "Please enter a valid email address.";
+  }
+  if (normalized.includes("..") || !EMAIL_REGEX.test(normalized)) {
+    return "Please enter a valid email address.";
+  }
+  const [localPart, domain] = normalized.split("@");
+  if (!localPart || !domain || localPart.startsWith(".") || localPart.endswith?.(".")) {
+    return "Please enter a valid email address.";
+  }
+  if (localPart.endsWith(".")) {
+    return "Please enter a valid email address.";
+  }
+  const labels = domain.split(".");
+  if (
+    labels.length < 2 ||
+    labels[labels.length - 1].length < 2 ||
+    labels.some((lbl) => !lbl || lbl.startsWith("-") || lbl.endsWith("-") || lbl.length > 63)
+  ) {
+    return "Please enter a valid email address.";
+  }
+  return null;
+}
+
+export function validatePasswordInput(password, { minLength = MIN_PASSWORD_LENGTH } = {}) {
+  if (typeof password !== "string" || password.length < minLength) {
+    return `Password must be at least ${minLength} characters long.`;
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    return `Password must not exceed ${MAX_PASSWORD_LENGTH} characters.`;
+  }
+  return null;
+}
+
+export function validateTitleInput(rawTitle) {
+  const trimmed = (rawTitle || "").trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_TITLE_LENGTH) {
+    return `Title must not exceed ${MAX_TITLE_LENGTH} characters.`;
+  }
+  return null;
 }

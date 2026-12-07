@@ -49,6 +49,32 @@ services:
     networks:
       - shortener_network
 
+  redis-ratelimit:
+    image: redis:7-alpine
+    container_name: url-shortener-redis-ratelimit
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+        "--maxmemory",
+        "64mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - shortener_network
+
   migrator:
     build:
       context: ./backend
@@ -87,12 +113,14 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      RATE_LIMIT_REDIS_URL: ${RATE_LIMIT_REDIS_URL:-redis://redis-ratelimit:6379/0}
       SHORT_BASE_URL: ${SHORT_BASE_URL:-http://localhost:8081}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8081,http://127.0.0.1:8081,http://localhost:5173,http://127.0.0.1:5173}
       CORS_ALLOW_CREDENTIALS: ${CORS_ALLOW_CREDENTIALS:-false}
       APP_ENV: ${APP_ENV:-development}
       ENABLE_API_DOCS: ${ENABLE_API_DOCS:-true}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      CSRF_SECRET_KEY: ${CSRF_SECRET_KEY:-dev-local-csrf-key-change-me-in-production-32bytes}
       RATE_LIMIT_SHORTEN_LIMIT: ${RATE_LIMIT_SHORTEN_LIMIT:-10}
       RATE_LIMIT_SHORTEN_WINDOW_SECONDS: ${RATE_LIMIT_SHORTEN_WINDOW_SECONDS:-60}
       RATE_LIMIT_REDIRECT_LIMIT: ${RATE_LIMIT_REDIRECT_LIMIT:-120}
@@ -108,6 +136,8 @@ services:
       migrator:
         condition: service_completed_successfully
       redis:
+        condition: service_healthy
+      redis-ratelimit:
         condition: service_healthy
     user: "10001:10001"
     read_only: true

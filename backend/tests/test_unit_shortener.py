@@ -163,7 +163,7 @@ async def test_api_error_handlers_and_degraded_health(monkeypatch):
 
     ok_redis = MagicMock()
     ok_redis.eval.return_value = [1, 60]
-    monkeypatch.setattr(rl_mod, "redis_client", ok_redis)
+    monkeypatch.setattr(rl_mod, "rate_limit_redis_client", ok_redis)
 
     import app.api.health as health_mod
 

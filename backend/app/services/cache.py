@@ -105,3 +105,16 @@ def set_negative_cache(short_code: str, ttl_seconds: int) -> bool:
     except Exception as exc:
         logger.warning("Failed to set negative cache for %s: %s", short_code, type(exc).__name__)
         return False
+
+
+def delete_cache_entry(short_code: str) -> bool:
+    """
+    Delete any cached entry (positive or negative) for short_code.
+    Logs and returns False on Redis failure so database mutations still complete.
+    """
+    try:
+        redis_client.delete(f"url:{short_code}")
+        return True
+    except Exception as exc:
+        logger.warning("Failed to delete cache entry for %s: %s", short_code, type(exc).__name__)
+        return False

@@ -7,7 +7,7 @@ from fastapi import HTTPException, Request, status
 from app.core.config import settings
 from app.core.exceptions import RateLimitUnavailableError
 from app.core.logging import hash_ip_for_log, sanitize_log_value
-from app.db.connection import redis_client
+from app.db.connection import rate_limit_redis_client
 
 logger = logging.getLogger("url_shortener")
 
@@ -69,6 +69,47 @@ def extract_client_ip(request: Request) -> str:
     return peer_ip or "unknown"
 
 
+def enforce_rate_limit(
+    scope: str,
+    identifier: str,
+    limit: int,
+    window_seconds: int = 60,
+    fail_closed: bool = False,
+) -> None:
+    """Enforce an atomic Redis rate limit for a given scope and canonical identifier."""
+    safe_scope = sanitize_log_value(scope, max_len=32)
+    rate_key = f"ratelimit:{safe_scope}:{identifier}"
+
+    try:
+        result = rate_limit_redis_client.eval(_RATE_LIMIT_LUA, 1, rate_key, window_seconds)
+        current_count = int(result[0])
+        ttl = int(result[1])
+
+        if current_count > limit:
+            logger.warning(
+                "Rate limit exceeded: scope=%s client=%s count=%d",
+                safe_scope,
+                hash_ip_for_log(identifier),
+                current_count,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Please try again later.",
+                headers={"Retry-After": str(max(ttl, 1))},
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Rate limiter Redis error: scope=%s err=%s fail_closed=%s",
+            safe_scope,
+            type(exc).__name__,
+            fail_closed,
+        )
+        if fail_closed:
+            raise RateLimitUnavailableError()
+
+
 def rate_limit(
     scope: str,
     limit: int,
@@ -78,39 +119,14 @@ def rate_limit(
     """
     Dependency factory for atomic, scope-based IP rate limiting via Redis Lua script.
     """
-    safe_scope = sanitize_log_value(scope, max_len=32)
-
     def dependency(request: Request):
         client_ip = extract_client_ip(request)
-        rate_key = f"ratelimit:{safe_scope}:{client_ip}"
-
-        try:
-            result = redis_client.eval(_RATE_LIMIT_LUA, 1, rate_key, window_seconds)
-            current_count = int(result[0])
-            ttl = int(result[1])
-
-            if current_count > limit:
-                logger.warning(
-                    "Rate limit exceeded: scope=%s client=%s count=%d",
-                    safe_scope,
-                    hash_ip_for_log(client_ip),
-                    current_count,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Rate limit exceeded. Please try again later.",
-                    headers={"Retry-After": str(max(ttl, 1))},
-                )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.error(
-                "Rate limiter Redis error: scope=%s err=%s fail_closed=%s",
-                safe_scope,
-                type(exc).__name__,
-                fail_closed,
-            )
-            if fail_closed:
-                raise RateLimitUnavailableError()
+        enforce_rate_limit(
+            scope=scope,
+            identifier=client_ip,
+            limit=limit,
+            window_seconds=window_seconds,
+            fail_closed=fail_closed,
+        )
 
     return dependency

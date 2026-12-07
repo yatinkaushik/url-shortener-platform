@@ -36,6 +36,26 @@ class AliasConflictError(AppError):
     detail = "This custom alias is already in use. Please choose another."
 
 
+class AuthenticationError(AppError):
+    status_code = 401
+    detail = "Authentication required."
+
+
+class InvalidCredentialsError(AppError):
+    status_code = 401
+    detail = "Invalid email or password."
+
+
+class EmailAlreadyRegisteredError(AppError):
+    status_code = 409
+    detail = "An account with this email already exists."
+
+
+class CSRFError(AppError):
+    status_code = 403
+    detail = "Invalid or missing CSRF token."
+
+
 class DatabaseUnavailableError(AppError):
     status_code = 503
     detail = "Service temporarily unavailable. Please try again."

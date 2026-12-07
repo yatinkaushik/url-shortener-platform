@@ -1,5 +1,6 @@
 """Reusable end-to-end API and gateway security verification for the isolated test stack (:18080)."""
 
+import http.cookiejar
 import json
 import os
 import re
@@ -20,15 +21,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(NoRedirect)
 
 
-def request(method, path, body=None, extra_headers=None):
+def new_session_opener():
+    jar = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(NoRedirect, urllib.request.HTTPCookieProcessor(jar)), jar
+
+
+def request(method, path, body=None, extra_headers=None, custom_opener=None):
     headers = dict(extra_headers or {})
     data = None
     if body is not None:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+    active_opener = custom_opener or opener
     try:
-        with opener.open(req, timeout=5) as resp:
+        with active_opener.open(req, timeout=5) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, hdrs, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
@@ -62,19 +69,22 @@ def reset_isolated_rate_limits(redis_c: str):
 
 def main():
     redis_c = f"{TEST_PROJECT}-redis-1"
+    rl_c = f"{TEST_PROJECT}-redis-ratelimit-1"
     pg_c = f"{TEST_PROJECT}-postgres-1"
     be_c = f"{TEST_PROJECT}-backend-1"
 
-    reset_isolated_rate_limits(redis_c)
+    reset_isolated_rate_limits(rl_c)
 
-    # 1. Gateway security headers & API docs routing when enabled
-    s, h, _ = request("GET", "/health?check=1")
+    # 1. Gateway security headers, dual-Redis health & API docs routing when enabled
+    s, h, b_health = request("GET", "/health?check=1")
     assert s == 200
     assert_security_headers(h)
+    health_data = json.loads(b_health)
+    assert health_data["services"]["rate_limiter"] == "healthy", health_data
     s_doc, h_doc, _ = request("GET", "/openapi.json")
     assert s_doc == 200
     assert_security_headers(h_doc)
-    print("1. Security headers + /openapi.json gateway routing PASS")
+    print("1. Security headers, dual-Redis health + /openapi.json gateway routing PASS")
 
     # 2. Shorten permanent URL with path, query, fragment
     s, h, b = request("POST", "/api/v1/shorten", {"url": "https://example.com/perm?a=1&b=2#sec"})
@@ -142,7 +152,7 @@ def main():
     print("6. Negative caching (1 DB query for 2 requests) + invalid-format skip PASS")
 
     # 7. Phase 4: Custom aliases, case sensitivity, 409 conflicts, reserved rejection, negative-cache overwrite
-    reset_isolated_rate_limits(redis_c)
+    reset_isolated_rate_limits(rl_c)
     run_tag = uuid.uuid4().hex[:6]
     ca_lower = f"api-{run_tag}_1"
     ca_upper = ca_lower.upper()
@@ -218,8 +228,87 @@ def main():
     assert logs_post_admin.count("CACHE MISS") == miss_pre_admin
     print("7. Phase 4 custom aliases, 409 conflicts, case sensitivity, negative cache & SPA reservation PASS")
 
-    # 8. Forged X-Forwarded-For / X-Real-IP headers MUST NOT bypass rate limit
-    reset_isolated_rate_limits(redis_c)
+    # 8. Phase 5: Auth, CSRF, ownership, lifecycle edits, cross-account isolation & cache consistency
+    reset_isolated_rate_limits(rl_c)
+    subprocess.check_call(
+        ["docker", "compose", "-p", TEST_PROJECT, "-f", "tests/docker-compose.test.yml", "restart", "nginx"],
+        stdout=subprocess.DEVNULL,
+    )
+
+    op_a, _ = new_session_opener()
+    op_b, _ = new_session_opener()
+
+    assert request("GET", "/api/v1/links", custom_opener=op_a)[0] == 401
+    s_csrf, h_csrf, b_csrf = request("GET", "/api/v1/auth/csrf", custom_opener=op_a)
+    assert s_csrf == 200 and "no-store" in h_csrf.get("cache-control", "")
+    pre_csrf_a = json.loads(b_csrf)["csrf_token"]
+
+    email_a = f"e2e.a.{uuid.uuid4().hex[:8]}@example.com"
+    pwd_a = "GatewayAuth-Password-2026!"
+    s_reg_a, h_reg_a, b_reg_a = request(
+        "POST",
+        "/api/v1/auth/register",
+        {"email": email_a, "password": pwd_a},
+        extra_headers={"X-CSRF-Token": pre_csrf_a, "Origin": BASE},
+        custom_opener=op_a,
+    )
+    assert s_reg_a == 201, (s_reg_a, b_reg_a)
+    assert "no-store" in h_reg_a.get("cache-control", "")
+    assert "password" not in b_reg_a.lower()
+    csrf_a = json.loads(b_reg_a)["csrf_token"]
+
+    # Client-supplied owner_id rejected, CSRF missing/cross-origin rejected
+    assert request("POST", "/api/v1/shorten", {"url": "https://example.com/f", "owner_id": 1}, extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 422
+    assert request("POST", "/api/v1/shorten", {"url": "https://example.com/nocsrf"}, custom_opener=op_a)[0] == 403
+    assert request("POST", "/api/v1/shorten", {"url": "https://example.com/evil"}, extra_headers={"X-CSRF-Token": csrf_a, "Origin": "https://evil.example"}, custom_opener=op_a)[0] == 403
+
+    own_alias = f"p5own-{uuid.uuid4().hex[:6]}"
+    s_own, _, b_own = request(
+        "POST",
+        "/api/v1/shorten",
+        {"url": "https://example.com/owned-1", "custom_alias": own_alias, "title": "Gateway Owned"},
+        extra_headers={"X-CSRF-Token": csrf_a},
+        custom_opener=op_a,
+    )
+    assert s_own == 201 and json.loads(b_own)["is_owned"] is True
+
+    # Edit destination & test immediate redirect update, deactivate, reactivate
+    assert request("PATCH", f"/api/v1/links/{own_alias}", {"url": "https://example.com/owned-2"}, extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 200
+    s_r2, h_r2, _ = request("GET", f"/{own_alias}")
+    assert s_r2 == 302 and h_r2.get("location") == "https://example.com/owned-2"
+
+    assert request("PATCH", f"/api/v1/links/{own_alias}", {"is_active": False}, extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 200
+    assert request("GET", f"/{own_alias}")[0] == 404
+    assert request("PATCH", f"/api/v1/links/{own_alias}", {"is_active": True}, extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 200
+    assert request("GET", f"/{own_alias}")[0] == 302
+
+    # Account B cross-account isolation
+    pre_csrf_b = json.loads(request("GET", "/api/v1/auth/csrf", custom_opener=op_b)[2])["csrf_token"]
+    s_reg_b, _, b_reg_b = request(
+        "POST",
+        "/api/v1/auth/register",
+        {"email": f"e2e.b.{uuid.uuid4().hex[:8]}@example.com", "password": pwd_a},
+        extra_headers={"X-CSRF-Token": pre_csrf_b},
+        custom_opener=op_b,
+    )
+    assert s_reg_b == 201
+    csrf_b = json.loads(b_reg_b)["csrf_token"]
+    assert request("GET", f"/api/v1/links/{own_alias}", custom_opener=op_b)[0] == 404
+    assert request("PATCH", f"/api/v1/links/{own_alias}", {"title": "Hijack"}, extra_headers={"X-CSRF-Token": csrf_b}, custom_opener=op_b)[0] == 404
+    assert request("DELETE", f"/api/v1/links/{own_alias}", extra_headers={"X-CSRF-Token": csrf_b}, custom_opener=op_b)[0] == 404
+
+    # Soft delete stops redirect AND blocks alias reuse
+    assert request("DELETE", f"/api/v1/links/{own_alias}", extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 200
+    assert request("GET", f"/{own_alias}")[0] == 404
+    assert request("POST", "/api/v1/shorten", {"url": "https://example.com/reclaim", "custom_alias": own_alias}, extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 409
+
+    # Logout invalidates session
+    assert request("POST", "/api/v1/auth/logout", extra_headers={"X-CSRF-Token": csrf_a}, custom_opener=op_a)[0] == 200
+    assert request("GET", "/api/v1/links", custom_opener=op_a)[0] == 401
+    print("8. Phase 5 gateway auth, CSRF, ownership, lifecycle & cross-account isolation PASS")
+
+    # 9. Forged X-Forwarded-For / X-Real-IP headers MUST NOT bypass rate limit
+    reset_isolated_rate_limits(rl_c)
     statuses = []
     for i in range(11):
         forged = {
@@ -232,10 +321,10 @@ def main():
             assert_security_headers(hdrs)
             assert int(hdrs["retry-after"]) >= 1
     assert statuses[:10] == [201] * 10 and statuses[10] == 429, statuses
-    print("8. Forged forwarding headers blocked; rate limit enforced (10x 201, 11th 429) PASS")
+    print("9. Forged forwarding headers blocked; rate limit enforced (10x 201, 11th 429) PASS")
 
     # Reset isolated rate limits cleanly after saturation test
-    reset_isolated_rate_limits(redis_c)
+    reset_isolated_rate_limits(rl_c)
 
 
 if __name__ == "__main__":

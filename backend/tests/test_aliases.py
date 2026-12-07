@@ -15,7 +15,7 @@ from app.core.alias_validator import (
 )
 from app.core.exceptions import AliasConflictError
 from app.db import url_repository
-from app.db.connection import get_db_connection, open_db_pool, redis_client
+from app.db.connection import get_db_connection, open_db_pool, rate_limit_redis_client, redis_client
 from app.main import app
 from app.services import cache as cache_service
 from app.services import shortener as shortener_service
@@ -138,12 +138,12 @@ def _lifespan():
 @pytest.fixture(autouse=True)
 def _reset_rate_limits(request):
     if request.node.get_closest_marker("integration") is not None:
-        for key in redis_client.keys("ratelimit:*"):
-            redis_client.delete(key)
+        for key in rate_limit_redis_client.keys("ratelimit:*"):
+            rate_limit_redis_client.delete(key)
     yield
     if request.node.get_closest_marker("integration") is not None:
-        for key in redis_client.keys("ratelimit:*"):
-            redis_client.delete(key)
+        for key in rate_limit_redis_client.keys("ratelimit:*"):
+            rate_limit_redis_client.delete(key)
 
 
 @pytest.mark.integration
@@ -225,8 +225,8 @@ async def test_custom_alias_collision_with_existing_random_code(_lifespan):
 async def test_custom_alias_validation_errors_http_422(_lifespan):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         for bad_alias in ["", "   ", " ab ", "ab", "a" * 33, "-bad", "bad-", "bad.name", "Admin", "API", "health"]:
-            for key in redis_client.keys("ratelimit:*"):
-                redis_client.delete(key)
+            for key in rate_limit_redis_client.keys("ratelimit:*"):
+                rate_limit_redis_client.delete(key)
             res = await ac.post(
                 "/api/v1/shorten",
                 json={"url": "https://example.com/x", "custom_alias": bad_alias},

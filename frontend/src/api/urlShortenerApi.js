@@ -1,26 +1,36 @@
 // Default to same-origin relative requests (""), avoiding localhost fallback in production builds.
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
 
-export async function createShortUrl({ url, expiresInMinutes, customAlias }) {
-  const payload = { url };
-  if (expiresInMinutes !== undefined && expiresInMinutes !== null) {
-    payload.expires_in_minutes = expiresInMinutes;
+export class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
   }
-  if (customAlias) {
-    payload.custom_alias = customAlias;
+}
+
+async function apiRequest(path, { method = "GET", body, csrfToken } = {}) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (csrfToken && method !== "GET" && method !== "HEAD") {
+    headers["X-CSRF-Token"] = csrfToken;
   }
 
   let res;
   try {
-    res = await fetch(`${API_BASE_URL}/api/v1/shorten`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+    res = await fetch(`${API_BASE_URL}${path}`, {
+      method,
+      credentials: "same-origin",
+      headers: Object.keys(headers).length ? headers : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (err) {
     if (err instanceof TypeError) {
-      throw new Error(
-        "Unable to reach the server. Please verify the service is running and try again."
+      throw new ApiError(
+        "Unable to reach the server. Please verify the service is running and try again.",
+        0
       );
     }
     throw err;
@@ -38,34 +48,144 @@ export async function createShortUrl({ url, expiresInMinutes, customAlias }) {
 
   if (!res.ok) {
     if (res.status === 409) {
-      throw new Error(
+      throw new ApiError(
         typeof data?.detail === "string"
           ? data.detail
-          : "This custom alias is already in use. Please choose another."
+          : "A conflict occurred with an existing resource.",
+        409
       );
     }
     if (res.status === 413) {
-      throw new Error("Request payload is too large.");
+      throw new ApiError("Request payload is too large.", 413);
     }
     if (res.status === 429) {
-      throw new Error("Rate limit exceeded. Please wait a minute before creating more links.");
+      throw new ApiError(
+        "Too many requests. Please wait before trying again.",
+        429
+      );
     }
     if (res.status >= 500) {
       const serverDetail = typeof data?.detail === "string" ? data.detail : null;
-      throw new Error(
-        serverDetail || `Server or gateway error (${res.status}). Please try again shortly.`
+      throw new ApiError(
+        serverDetail || `Server or gateway error (${res.status}). Please try again shortly.`,
+        res.status
       );
     }
-    const errorDetail =
+    const detailMsg =
       typeof data?.detail === "string"
         ? data.detail
-        : data?.detail?.[0]?.msg || `Failed to shorten URL (${res.status}).`;
-    throw new Error(errorDetail);
-  }
-
-  if (!data || !data.short_url) {
-    throw new Error("Received an unexpected response from the server.");
+        : data?.detail?.[0]?.msg || `Request failed (${res.status}).`;
+    throw new ApiError(detailMsg, res.status);
   }
 
   return data;
+}
+
+export async function createShortUrl({ url, expiresInMinutes, customAlias, title, csrfToken }) {
+  const payload = { url };
+  if (expiresInMinutes !== undefined && expiresInMinutes !== null) {
+    payload.expires_in_minutes = expiresInMinutes;
+  }
+  if (customAlias) {
+    payload.custom_alias = customAlias;
+  }
+  if (title) {
+    payload.title = title;
+  }
+
+  const data = await apiRequest("/api/v1/shorten", {
+    method: "POST",
+    body: payload,
+    csrfToken,
+  });
+  if (!data || !data.short_url) {
+    throw new ApiError("Received an unexpected response from the server.", 500);
+  }
+  return data;
+}
+
+export async function fetchAuthStatus() {
+  return apiRequest("/api/v1/auth/me", { method: "GET" });
+}
+
+export async function fetchCsrfToken() {
+  return apiRequest("/api/v1/auth/csrf", { method: "GET" });
+}
+
+export async function registerAccount({ email, password, csrfToken }) {
+  return apiRequest("/api/v1/auth/register", {
+    method: "POST",
+    body: { email, password },
+    csrfToken,
+  });
+}
+
+export async function loginAccount({ email, password, csrfToken }) {
+  return apiRequest("/api/v1/auth/login", {
+    method: "POST",
+    body: { email, password },
+    csrfToken,
+  });
+}
+
+export async function logoutAccount({ csrfToken }) {
+  return apiRequest("/api/v1/auth/logout", {
+    method: "POST",
+    csrfToken,
+  });
+}
+
+export async function changeAccountPassword({ currentPassword, newPassword, csrfToken }) {
+  return apiRequest("/api/v1/auth/change-password", {
+    method: "POST",
+    body: { current_password: currentPassword, new_password: newPassword },
+    csrfToken,
+  });
+}
+
+export async function fetchSessions() {
+  return apiRequest("/api/v1/auth/sessions", { method: "GET" });
+}
+
+export async function revokeUserSession(sessionId, { csrfToken }) {
+  return apiRequest(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+    csrfToken,
+  });
+}
+
+export async function fetchOwnedLinks({
+  page = 1,
+  pageSize = 10,
+  search = "",
+  status = "all",
+  sortBy = "created_at",
+  sortOrder = "desc",
+} = {}) {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+    status,
+    sort_by: sortBy,
+    sort_order: sortOrder,
+  });
+  if (search.trim()) {
+    params.set("search", search.trim());
+  }
+  return apiRequest(`/api/v1/links?${params.toString()}`, { method: "GET" });
+}
+
+export async function updateOwnedLink(shortCode, patch, { csrfToken }) {
+  return apiRequest(`/api/v1/links/${encodeURIComponent(shortCode)}`, {
+    method: "PATCH",
+    body: patch,
+    csrfToken,
+  });
+}
+
+export async function deleteOwnedLink(shortCode, { csrfToken }) {
+  return apiRequest(`/api/v1/links/${encodeURIComponent(shortCode)}`, {
+    method: "DELETE",
+    csrfToken,
+  });
 }

@@ -2,8 +2,8 @@ import re
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.db.connection import redis_client
-from app.main import app, lifespan
+from app.db.connection import open_db_pool, redis_client
+from app.main import app
 
 
 @pytest.fixture(scope="module")
@@ -12,10 +12,10 @@ def anyio_backend():
 
 
 @pytest.fixture(scope="module", autouse=True)
-async def initialize_app_lifespan():
-    """Trigger FastAPI lifespan (migrations + pools) during integration tests."""
-    async with lifespan(app):
-        yield
+def initialize_app_lifespan():
+    """Open shared DB pool during integration tests without closing it mid-session."""
+    open_db_pool()
+    yield
 
 
 @pytest.mark.integration
