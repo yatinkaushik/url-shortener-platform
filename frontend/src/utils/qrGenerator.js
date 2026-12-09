@@ -1,8 +1,7 @@
-import QRCode from "qrcode";
-
 const UNSAFE_SVG_PATTERN = /<script\b|on[a-z]+\s*=|javascript:|<foreignObject\b/i;
 
 export async function generateQrAssets(shortUrl) {
+  const { default: QRCode } = await import("qrcode");
   const options = {
     errorCorrectionLevel: "M",
     margin: 4,

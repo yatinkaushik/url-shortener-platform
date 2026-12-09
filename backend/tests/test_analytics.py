@@ -26,7 +26,7 @@ from app.db.connection import (
     redis_client,
 )
 from app.main import app
-from app.workers.analytics_worker import AnalyticsWorker
+from app.workers.analytics_worker import AnalyticsWorker, main as worker_main, parse_stream_event
 
 
 def _clear_rate_limits():
@@ -472,3 +472,339 @@ def test_runtime_role_cannot_write_click_events(_pool):
                 with pytest.raises(InsufficientPrivilege):
                     cur.execute(forbidden)
                 conn.rollback()
+
+
+def test_parse_stream_event_edge_cases_and_malformed_inputs():
+    naive_ts = "2026-12-08T12:30:00"
+    parsed = parse_stream_event(
+        {
+            "event_id": str(uuid.uuid4()),
+            "url_id": "42",
+            "occurred_at": naive_ts,
+            "visitor_hash": "F" * 64,
+            "referrer_host": "",
+            "browser": "",
+            "os": "",
+            "device": "SmartToaster",
+            "is_bot": "true",
+        }
+    )
+    assert parsed["occurred_at"].tzinfo == timezone.utc
+    assert parsed["visitor_hash"] == "f" * 64
+    assert parsed["referrer_host"] == "Direct / Unknown"
+    assert parsed["browser"] == "Unknown"
+    assert parsed["os"] == "Unknown"
+    assert parsed["device"] == "Other"
+    assert parsed["is_bot"] is True
+
+    with pytest.raises(ValueError, match="url_id"):
+        parse_stream_event(
+            {
+                "event_id": str(uuid.uuid4()),
+                "url_id": "0",
+                "occurred_at": naive_ts,
+                "visitor_hash": "a" * 64,
+            }
+        )
+
+    with pytest.raises(ValueError, match="visitor_hash"):
+        parse_stream_event(
+            {
+                "event_id": str(uuid.uuid4()),
+                "url_id": "1",
+                "occurred_at": naive_ts,
+                "visitor_hash": "z" * 64,
+            }
+        )
+
+
+@pytest.mark.integration
+def test_worker_mixed_batch_integrity_retry_exhaustion_saturation_and_cli(_pool, monkeypatch):
+    import app.workers.analytics_worker as worker_mod
+
+    stream = f"analytics:wadv:{uuid.uuid4().hex[:8]}"
+    dlq = f"{stream}:dlq"
+    admin_dsn = os.environ.get("MIGRATION_TEST_DATABASE_URL") or settings.database_conninfo
+
+    code = f"wadv-{uuid.uuid4().hex[:6]}"
+    with psycopg.connect(admin_dsn) as conn:
+        url_id = conn.execute(
+            "INSERT INTO urls (short_code, original_url) VALUES (%s, 'https://example.com/wadv') RETURNING id;",
+            (code,),
+        ).fetchone()[0]
+        conn.commit()
+
+    # 1. Mixed batch with one valid FK event and one bogus FK event -> partial commit + DLQ isolation
+    w = AnalyticsWorker(db_conninfo=admin_dsn, consumer_name=f"c-{uuid.uuid4().hex[:4]}")
+    w.stream_name = stream
+    w.dlq_name = dlq
+    w.claim_idle_ms = 0
+    w.max_retries = 2
+    w.ensure_group()
+
+    good_id = str(uuid.uuid4())
+    analytics_redis_client.xadd(
+        stream,
+        {
+            "event_id": good_id,
+            "url_id": str(url_id),
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "visitor_hash": "c" * 64,
+            "referrer_host": "Direct / Unknown",
+            "browser": "Chrome",
+            "os": "Linux",
+            "device": "Desktop",
+            "is_bot": "0",
+        },
+    )
+    analytics_redis_client.xadd(
+        stream,
+        {
+            "event_id": str(uuid.uuid4()),
+            "url_id": "999999999",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "visitor_hash": "d" * 64,
+            "referrer_host": "Direct / Unknown",
+            "browser": "Chrome",
+            "os": "Linux",
+            "device": "Desktop",
+            "is_bot": "0",
+        },
+    )
+
+    processed = w.process_once(block_ms=10)
+    assert processed == 1
+    assert analytics_redis_client.xlen(dlq) == 1
+    with psycopg.connect(admin_dsn) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM click_events WHERE event_id = %s;", (uuid.UUID(good_id),)).fetchone()[0] == 1
+
+    # 2. Transient DB OperationalError retries cleanly and DLQs after max_retries=2
+    retry_id = str(uuid.uuid4())
+    analytics_redis_client.xadd(
+        stream,
+        {
+            "event_id": retry_id,
+            "url_id": str(url_id),
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "visitor_hash": "e" * 64,
+            "referrer_host": "Direct / Unknown",
+            "browser": "Firefox",
+            "os": "Windows",
+            "device": "Desktop",
+            "is_bot": "0",
+        },
+    )
+
+    real_insert = worker_mod.insert_click_events_batch
+    monkeypatch.setattr(worker_mod, "insert_click_events_batch", lambda *_a, **_kw: (_ for _ in ()).throw(psycopg.OperationalError("temp down")))
+    assert w.process_once(block_ms=10) == 0  # Attempt 1 leaves pending in PEL
+    assert w.process_once(block_ms=10) == 0  # Attempt 2 reaches max_retries=2 and moves to DLQ via XAUTOCLAIM
+    assert analytics_redis_client.xlen(dlq) == 2
+    monkeypatch.setattr(worker_mod, "insert_click_events_batch", real_insert)
+
+    # 3. Queue saturation with strict MAXLEN retains only newest bounded entries
+    for idx in range(10):
+        analytics_redis_client.xadd(
+            stream,
+            {
+                "event_id": str(uuid.uuid4()),
+                "url_id": str(url_id),
+                "occurred_at": datetime.now(timezone.utc).isoformat(),
+                "visitor_hash": f"{idx:064x}",
+                "referrer_host": "Direct / Unknown",
+                "browser": "Chrome",
+                "os": "Linux",
+                "device": "Desktop",
+                "is_bot": "0",
+            },
+            maxlen=5,
+            approximate=False,
+        )
+    assert analytics_redis_client.xlen(stream) == 5
+
+    # 4. Retention throttling & CLI --once / --prune-only entry points
+    assert w.maybe_prune_retention(force=True) == 0
+    assert w.maybe_prune_retention(force=False) == 0  # Throttled cleanly inside interval
+    w.close()
+
+    monkeypatch.setattr(settings, "ANALYTICS_STREAM_NAME", stream)
+    monkeypatch.setattr(settings, "ANALYTICS_DLQ_STREAM_NAME", dlq)
+    monkeypatch.setenv("DATABASE_URL", admin_dsn)
+    monkeypatch.setattr(worker_mod, "AnalyticsWorker", lambda: AnalyticsWorker(db_conninfo=admin_dsn, consumer_name="cli-test"))
+    assert worker_main(["--once"]) == 0
+    assert worker_main(["--prune-only"]) == 0
+
+    analytics_redis_client.delete(stream, dlq)
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_multiday_unique_rotation_deleted_links_and_outage_counters(_pool, monkeypatch):
+    from app.services.analytics_ingest import get_ingest_counters
+
+    admin_dsn = os.environ.get("MIGRATION_TEST_DATABASE_URL") or settings.database_conninfo
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost:8081") as client:
+        state = await _register_user(client, "rot")
+        alias_live = f"rotL-{uuid.uuid4().hex[:6]}"
+        alias_del = f"rotD-{uuid.uuid4().hex[:6]}"
+
+        assert (
+            await client.post(
+                "/api/v1/shorten",
+                json={"url": "https://example.com/live", "custom_alias": alias_live},
+                headers={"X-CSRF-Token": state["csrf"]},
+            )
+        ).status_code == 201
+        assert (
+            await client.post(
+                "/api/v1/shorten",
+                json={"url": "https://example.com/deleted", "custom_alias": alias_del},
+                headers={"X-CSRF-Token": state["csrf"]},
+            )
+        ).status_code == 201
+
+        day1 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+        day2 = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+        h_d1 = compute_visitor_hash("198.51.100.77", settings.ANALYTICS_HMAC_SECRET, day1)
+        h_d2 = compute_visitor_hash("198.51.100.77", settings.ANALYTICS_HMAC_SECRET, day2)
+        assert h_d1 != h_d2
+
+        with psycopg.connect(admin_dsn) as conn:
+            id_live = conn.execute("SELECT id FROM urls WHERE short_code = %s;", (alias_live,)).fetchone()[0]
+            id_del = conn.execute("SELECT id FROM urls WHERE short_code = %s;", (alias_del,)).fetchone()[0]
+            insert_click_events_batch(
+                conn,
+                [
+                    {
+                        "event_id": uuid.uuid4(),
+                        "url_id": id_live,
+                        "occurred_at": day1,
+                        "visitor_hash": h_d1,
+                        "referrer_host": "Direct / Unknown",
+                        "browser": "Chrome",
+                        "os": "Linux",
+                        "device": "Desktop",
+                        "is_bot": False,
+                    },
+                    {
+                        "event_id": uuid.uuid4(),
+                        "url_id": id_live,
+                        "occurred_at": day1 + timedelta(hours=2),
+                        "visitor_hash": h_d1,
+                        "referrer_host": "Direct / Unknown",
+                        "browser": "Chrome",
+                        "os": "Linux",
+                        "device": "Desktop",
+                        "is_bot": False,
+                    },
+                    {
+                        "event_id": uuid.uuid4(),
+                        "url_id": id_live,
+                        "occurred_at": day2,
+                        "visitor_hash": h_d2,
+                        "referrer_host": "github.com",
+                        "browser": "Chrome",
+                        "os": "Linux",
+                        "device": "Desktop",
+                        "is_bot": False,
+                    },
+                    {
+                        "event_id": uuid.uuid4(),
+                        "url_id": id_del,
+                        "occurred_at": day2 + timedelta(hours=1),
+                        "visitor_hash": h_d2,
+                        "referrer_host": "Direct / Unknown",
+                        "browser": "Firefox",
+                        "os": "Windows",
+                        "device": "Desktop",
+                        "is_bot": False,
+                    },
+                ],
+            )
+            conn.commit()
+
+        # Period-wide estimate counts distinct daily-rotated hashes across UTC boundaries (upper bound = 2)
+        period_res = await client.get(
+            f"/api/v1/analytics/links/{alias_live}?start_date=2026-12-05&end_date=2026-12-06&granularity=day"
+        )
+        assert period_res.status_code == 200
+        pj = period_res.json()
+        assert pj["total_clicks"] == 3
+        assert pj["estimated_unique_visitors"] == 2
+        assert pj["unique_visitors_method"] == "daily_rotated_hmac_upper_bound"
+
+        # Deactivate & delete alias_del: overview keeps historical clicks, per-link & filtered export return 404
+        assert (
+            await client.patch(
+                f"/api/v1/links/{alias_live}",
+                json={"is_active": False},
+                headers={"X-CSRF-Token": state["csrf"]},
+            )
+        ).status_code == 200
+        assert (await client.get(f"/api/v1/analytics/links/{alias_live}")).status_code == 200  # Deactivated still viewable
+        assert (
+            await client.delete(
+                f"/api/v1/links/{alias_del}",
+                headers={"X-CSRF-Token": state["csrf"]},
+            )
+        ).status_code == 200
+        assert (await client.get(f"/api/v1/analytics/links/{alias_del}")).status_code == 404
+        ov_res = await client.get("/api/v1/analytics/overview?start_date=2026-12-05&end_date=2026-12-06")
+        assert ov_res.status_code == 200
+        assert ov_res.json()["total_clicks"] == 4
+        assert ov_res.json()["deleted_links_included"] is True
+
+        # Date range & granularity validation edge cases
+        assert (
+            await client.get("/api/v1/analytics/overview?start_date=not-a-date")
+        ).status_code == 422
+        assert (
+            await client.get("/api/v1/analytics/overview?start_date=2026-11-01&end_date=2026-11-20&granularity=hour")
+        ).status_code == 422
+
+        # Trigger ingest failure counter cleanly during analytics outage
+        import app.services.analytics_ingest as ingest_mod
+
+        class FailRedis:
+            def xadd(self, *_a, **_kw):
+                raise ConnectionError("redis-analytics down")
+
+        before_dropped = get_ingest_counters()["dropped"]
+        monkeypatch.setattr(ingest_mod, "analytics_redis_client", FailRedis())
+        assert (
+            await client.patch(
+                f"/api/v1/links/{alias_live}",
+                json={"is_active": True},
+                headers={"X-CSRF-Token": state["csrf"]},
+            )
+        ).status_code == 200
+        assert (await client.get(f"/{alias_live}", follow_redirects=False)).status_code == 302
+        assert get_ingest_counters()["dropped"] == before_dropped + 1
+
+
+def test_worker_run_forever_graceful_shutdown(monkeypatch):
+    import app.workers.analytics_worker as worker_mod
+
+    w = AnalyticsWorker(db_conninfo="postgresql://u:p@localhost:5432/db", analytics_redis_url="redis://localhost:6379/0", consumer_name="stop-test")
+    calls = {"group": 0, "process": 0, "prune": 0, "closed": False}
+
+    def fake_ensure():
+        calls["group"] += 1
+
+    def fake_process(*, block_ms=1000):
+        calls["process"] += 1
+        w.stop_requested = True
+        return 0
+
+    def fake_prune(*, force=False):
+        calls["prune"] += 1
+        return 0
+
+    monkeypatch.setattr(w, "ensure_group", fake_ensure)
+    monkeypatch.setattr(w, "process_once", fake_process)
+    monkeypatch.setattr(w, "maybe_prune_retention", fake_prune)
+    monkeypatch.setattr(w, "close", lambda: calls.__setitem__("closed", True))
+    monkeypatch.setattr(worker_mod, "_touch_heartbeat", lambda: None)
+
+    w.run_forever()
+    assert calls == {"group": 1, "process": 1, "prune": 1, "closed": True}

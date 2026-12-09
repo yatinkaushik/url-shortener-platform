@@ -267,23 +267,25 @@ describe("Authentication and Personal Link Dashboard", () => {
     expect(await screen.findByText(/Page 2 of 2/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^Previous$/i }));
 
-    // Edit first link
-    const alphaItem = screen.getByText("Alpha Docs").closest("li");
-    await user.click(within(alphaItem).getByRole("button", { name: /^Edit$/i }));
-    await user.clear(within(alphaItem).getByLabelText(/Destination URL/i));
-    await user.type(within(alphaItem).getByLabelText(/Destination URL/i), "https://example.com/alpha-v2");
-    await user.click(within(alphaItem).getByRole("button", { name: /Save changes/i }));
+    // Edit first link via Edit Dialog
+    const alphaRow = screen.getByText("Alpha Docs").closest("tr, li");
+    await user.click(within(alphaRow).getByRole("button", { name: /^Edit$/i }));
+    const editDialog = await screen.findByRole("dialog");
+    await user.clear(within(editDialog).getByLabelText(/Destination URL/i));
+    await user.type(within(editDialog).getByLabelText(/Destination URL/i), "https://example.com/alpha-v2");
+    await user.click(within(editDialog).getByRole("button", { name: /Save changes/i }));
     expect(await screen.findByText("https://example.com/alpha-v2")).toBeInTheDocument();
 
-    // Deactivate + confirm Delete
-    const updatedItem = screen.getByText("Alpha Docs").closest("li");
-    await user.click(within(updatedItem).getByRole("button", { name: /Deactivate/i }));
+    // Deactivate + confirm Delete via ConfirmationDialog
+    const updatedRow = screen.getByText("Alpha Docs").closest("tr, li");
+    await user.click(within(updatedRow).getByRole("button", { name: /Deactivate/i }));
     await waitFor(() => {
-      expect(within(screen.getByText("Alpha Docs").closest("li")).getByText("deactivated")).toBeInTheDocument();
+      expect(within(screen.getByText("Alpha Docs").closest("tr, li")).getByText("deactivated")).toBeInTheDocument();
     });
 
-    await user.click(within(screen.getByText("Alpha Docs").closest("li")).getByRole("button", { name: /^Delete$/i }));
-    await user.click(within(screen.getByText("Alpha Docs").closest("li")).getByRole("button", { name: /Confirm delete/i }));
+    await user.click(within(screen.getByText("Alpha Docs").closest("tr, li")).getByRole("button", { name: /^Delete$/i }));
+    const confirmDialog = await screen.findByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: /Confirm delete/i }));
     await waitFor(() => {
       expect(screen.queryByText("Alpha Docs")).not.toBeInTheDocument();
     });

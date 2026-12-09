@@ -44,11 +44,13 @@ def verify_primary_readonly(browser):
             sw: document.documentElement.scrollWidth,
             cardLeft: card.left,
             cardRight: card.right,
-            cardWidth: card.width
+            cardWidth: card.width,
+            inlineStyles: document.querySelectorAll('[style]').length
         };
     }""")
-    assert layout["bodyBg"] == "rgb(15, 23, 42)", layout
+    assert layout["bodyBg"] in ("rgb(248, 250, 252)", "rgb(9, 13, 22)"), layout
     assert layout["rootBorder"] == "0px", layout
+    assert layout["inlineStyles"] == 0, layout
     assert layout["sw"] <= layout["vw"], layout
     assert abs(layout["cardLeft"] - (layout["vw"] - layout["cardRight"])) <= 2.0, layout
 
@@ -57,13 +59,21 @@ def verify_primary_readonly(browser):
     assert health["status"] == 200 and health["body"]["status"] == "healthy", health
     assert health["body"]["services"]["analytics"] == "healthy", health
 
-    # Mobile check on primary
-    page.set_viewport_size({"width": 375, "height": 812})
-    mobile = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
-    assert mobile["sw"] <= mobile["vw"], mobile
+    # Multi-viewport responsive check on primary (320 to 1920)
+    for vw in (320, 375, 390, 768, 1024, 1440, 1920):
+        page.set_viewport_size({"width": vw, "height": 812})
+        m = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
+        assert m["sw"] <= m["vw"], (vw, m)
+    mobile = {"vw": 375, "sw": 375}
 
     # Direct SPA routes work cleanly on primary (read-only)
-    for route, heading_re in [("/login", "Sign In"), ("/register", "Create Account"), ("/analytics", "Sign In")]:
+    for route, heading_re in [
+        ("/login", "Sign In"),
+        ("/register", "Create Account"),
+        ("/analytics", "Sign In"),
+        ("/links", "Sign In"),
+        ("/settings", "Sign In"),
+    ]:
         r_spa = page.goto(f"{PRIMARY_URL}{route}", wait_until="networkidle")
         assert r_spa.status == 200, (route, r_spa.status)
         assert page.locator("h1").inner_text().strip() == heading_re
@@ -234,8 +244,9 @@ console.log(out ? out.data : '');
     page.click("button:has-text('Confirm clear')")
     assert page.locator(".history-list .history-item").count() == 0
 
-    # Privacy toggle disables saving
-    page.uncheck("#history-enabled-toggle")
+    # Privacy toggle (Switch role) disables saving
+    page.click("#history-enabled-toggle")
+    assert page.locator("#history-enabled-toggle").get_attribute("aria-checked") == "false"
     page.fill("#url", "https://example.com/no-history")
     page.fill("#custom-alias", "")
     page.select_option("#expiry", "")
@@ -243,7 +254,38 @@ console.log(out ? out.data : '');
         page.click("button.submit-btn")
     assert nohist_resp.value.status == 201
     assert page.locator(".history-list .history-item").count() == 0
-    page.check("#history-enabled-toggle")
+    page.click("#history-enabled-toggle")
+    assert page.locator("#history-enabled-toggle").get_attribute("aria-checked") == "true"
+
+    # Theme selector Light / Dark persistence on Landing + real Chromium axe check
+    after_dir = os.environ.get("PHASE7_SCREENSHOT_DIR", "")
+    axe_js_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "node_modules", "axe-core", "axe.min.js")
+    axe_src = open(axe_js_path, encoding="utf-8").read() if os.path.exists(axe_js_path) else None
+
+    def run_browser_axe(p_obj, label):
+        if not axe_src:
+            return
+        violations = p_obj.evaluate(
+            "(src) => { if (!window.axe) { (0, eval)(src); } return window.axe.run(document).then(r => r.violations.filter(v => ['serious','critical'].includes(v.impact))); }",
+            axe_src,
+        )
+        assert not violations, (label, violations)
+
+    page.select_option("#guest-theme-select", "light")
+    assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "light"
+    run_browser_axe(page, "landing-light")
+    if after_dir:
+        os.makedirs(after_dir, exist_ok=True)
+        page.evaluate("window.scrollTo(0, 0)")
+        page.screenshot(path=os.path.join(after_dir, "01_landing_light_desktop.png"), full_page=True)
+
+    page.select_option("#guest-theme-select", "dark")
+    page.reload(wait_until="networkidle")
+    assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "dark"
+    run_browser_axe(page, "landing-dark")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "02_landing_dark_desktop.png"), full_page=True)
+    page.select_option("#guest-theme-select", "system")
 
     # Phase 5 E2E: Account A registration, session restore, owned link CRUD, cross-account isolation, password change & logout
     acct_a_email = f"pw.a.{uuid.uuid4().hex[:6]}@example.com"
@@ -276,23 +318,24 @@ console.log(out ? out.data : '');
     assert own_create.value.status == 201
     page.wait_for_selector(f"text={ISOLATED_URL}/{owned_alias}")
 
-    # Edit destination & expiration -> verify redirect immediately serves updated destination
-    item_li = page.locator("ul[aria-label='Owned short links'] li", has_text=owned_alias)
-    item_li.locator("button:has-text('Edit')").click()
-    item_li.locator(f"#edit-url-{owned_alias}").fill("https://example.com/pw-owned-v2")
-    item_li.locator(f"#edit-expiry-{owned_alias}").select_option("60")
-    item_li.locator("button:has-text('Save changes')").click()
+    # Edit destination & expiration via Edit Dialog -> verify redirect immediately serves updated destination
+    item_row = page.locator("table[aria-label='Owned short links'] tbody tr", has_text=owned_alias)
+    item_row.locator("button:has-text('Edit')").click()
+    edit_dlg = page.locator("[role='dialog']")
+    edit_dlg.locator(f"#edit-url-{owned_alias}").fill("https://example.com/pw-owned-v2")
+    edit_dlg.locator(f"#edit-expiry-{owned_alias}").select_option("60")
+    edit_dlg.locator("button:has-text('Save changes')").click()
     page.wait_for_selector("text=https://example.com/pw-owned-v2")
     r_v2 = ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0)
     assert r_v2.status == 302 and r_v2.headers.get("location") == "https://example.com/pw-owned-v2"
 
     # Deactivate -> redirect 404 -> Reactivate -> redirect 302
-    item_li.locator("button:has-text('Deactivate')").click()
-    item_li.locator("span.badge-deactivated").wait_for()
+    item_row.locator("button:has-text('Deactivate')").click()
+    item_row.locator("span.badge-deactivated").wait_for()
     assert ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0).status == 404
 
-    item_li.locator("button:has-text('Reactivate')").click()
-    item_li.locator("span.badge-permanent, span.badge-expiring").first.wait_for()
+    item_row.locator("button:has-text('Reactivate')").click()
+    item_row.locator("span.badge-permanent").first.wait_for()
     r_react = ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0)
     assert r_react.status == 302 and r_react.headers.get("location") == "https://example.com/pw-owned-v2"
 
@@ -307,7 +350,7 @@ console.log(out ? out.data : '');
     )
     assert r_ref.status == 302
 
-    item_li.locator("button:has-text('Analytics')").click()
+    item_row.locator("button:has-text('Analytics')").click()
     page.wait_for_selector("#analytics-heading")
     deadline = time.monotonic() + 12.0
     total_txt = "0"
@@ -379,10 +422,49 @@ console.log(out ? out.data : '');
         )
         time.sleep(1.5)
 
-    # Return to /dashboard to continue lifecycle + cross-account checks
+    # Return to /dashboard to capture Phase 7 views, test responsive table/cards, and run cross-account checks
     page.click("nav a:has-text('Dashboard')")
     page.wait_for_selector("#dashboard-heading")
-    item_li = page.locator("ul[aria-label='Owned short links'] li", has_text=owned_alias)
+    run_browser_axe(page, "dashboard-light")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "05_dashboard_light_desktop.png"), full_page=True)
+        page.select_option("#workspace-theme-select", "dark")
+        page.wait_for_timeout(100)
+        page.screenshot(path=os.path.join(after_dir, "06_dashboard_dark_desktop.png"), full_page=True)
+        page.select_option("#workspace-theme-select", "light")
+
+    # Mobile (<768px) switches seamlessly to compact card list (ul[aria-label='Owned short links'] li)
+    page.set_viewport_size({"width": 375, "height": 812})
+    page.wait_for_selector("ul[aria-label='Owned short links'] li")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "09_dashboard_mobile.png"), full_page=True)
+    page.click("button[aria-label='Open navigation menu']")
+    page.click("nav a:has-text('My Links')")
+    page.wait_for_url(f"{ISOLATED_URL}/links")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "10_links_mobile.png"), full_page=True)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.wait_for_selector("table[aria-label='Owned short links']")
+    run_browser_axe(page, "my-links-desktop")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "07_links_desktop.png"), full_page=True)
+
+    page.click("nav a:has-text('Analytics')")
+    page.wait_for_url(f"{ISOLATED_URL}/analytics")
+    page.wait_for_selector("[data-testid='analytics-total-clicks']")
+    run_browser_axe(page, "analytics-desktop")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "08_analytics_desktop.png"), full_page=True)
+
+    page.click("nav a:has-text('Settings')")
+    page.wait_for_selector("#settings-heading")
+    run_browser_axe(page, "settings-desktop")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "12_settings_desktop.png"), full_page=True)
+
+    page.click("nav a:has-text('Dashboard')")
+    page.wait_for_selector("#dashboard-heading")
+    item_row = page.locator("table[aria-label='Owned short links'] tbody tr", has_text=owned_alias)
 
     # Account B in isolated context cannot see or mutate Account A's link
     ctx_b = browser.new_context(viewport={"width": 1280, "height": 800})
@@ -395,7 +477,7 @@ console.log(out ? out.data : '');
         page_b.click("button.submit-btn")
     assert reg_b_resp.value.status == 201
     page_b.wait_for_selector("#dashboard-heading")
-    assert page_b.locator("ul[aria-label='Owned short links'] li").count() == 0
+    assert page_b.locator("table[aria-label='Owned short links'] tbody tr").count() == 0
     assert ctx_b.request.get(f"{ISOLATED_URL}/api/v1/links/{owned_alias}").status == 404
     assert ctx_b.request.get(f"{ISOLATED_URL}/api/v1/analytics/links/{owned_alias}").status == 404
     page_b.goto(f"{ISOLATED_URL}/analytics/{owned_alias}", wait_until="networkidle")
@@ -403,10 +485,10 @@ console.log(out ? out.data : '');
     page_b.wait_for_timeout(150)
     ctx_b.close()
 
-    # Delete owned link and verify deleted alias cannot be reclaimed (409)
-    item_li.locator("button:has-text('Delete')").click()
-    item_li.locator("button:has-text('Confirm delete')").click()
-    item_li.wait_for(state="detached")
+    # Delete owned link via ConfirmationDialog and verify deleted alias cannot be reclaimed (409)
+    item_row.locator("button:has-text('Delete')").click()
+    page.locator("[role='dialog'] button:has-text('Confirm delete')").click()
+    item_row.wait_for(state="detached")
     assert ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0).status == 404
 
     # Check browser-local history on `/` stayed empty/separate (paused -> empty)
@@ -438,6 +520,9 @@ console.log(out ? out.data : '');
 
     page.click("nav a:has-text('Account')")
     page.wait_for_selector("#account-heading")
+    run_browser_axe(page, "account-desktop")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "11_account_desktop.png"), full_page=True)
     page.fill("#current-password", pwd_a1)
     page.fill("#new-password", pwd_a2)
     page.fill("#confirm-new-password", pwd_a2)
@@ -453,12 +538,22 @@ console.log(out ? out.data : '');
     # Logout invalidates session
     page.click("nav button:has-text('Log out')")
     page.wait_for_selector("h1:has-text('URL Shortener')")
+    page.goto(f"{ISOLATED_URL}/login", wait_until="networkidle")
+    run_browser_axe(page, "login-desktop")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "03_login_desktop.png"), full_page=True)
+    page.goto(f"{ISOLATED_URL}/register", wait_until="networkidle")
+    run_browser_axe(page, "register-desktop")
+    if after_dir:
+        page.screenshot(path=os.path.join(after_dir, "04_register_desktop.png"), full_page=True)
     page.goto(f"{ISOLATED_URL}/dashboard", wait_until="networkidle")
     page.wait_for_selector("#login-heading")
 
-    page.set_viewport_size({"width": 375, "height": 812})
-    mobile = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
-    assert mobile["sw"] <= mobile["vw"], mobile
+    for vw in (320, 375, 390, 768, 1024, 1440, 1920):
+        page.set_viewport_size({"width": vw, "height": 812})
+        m = page.evaluate("() => ({ vw: window.innerWidth, sw: document.documentElement.scrollWidth })")
+        assert m["sw"] <= m["vw"], (vw, m)
+    mobile = {"vw": 375, "sw": 375}
 
     assert not console_errs and not page_errs, (console_errs, page_errs)
     print(f"ISOLATED {ISOLATED_URL} E2E PASS:", {

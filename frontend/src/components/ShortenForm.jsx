@@ -9,6 +9,7 @@ import {
   validateDestinationUrlInput,
   validateTitleInput,
 } from "../utils/validation";
+import { Alert, Button, Input, Select } from "./ui";
 
 export default function ShortenForm({ loading, showTitle = false, onShorten }) {
   const [url, setUrl] = useState("");
@@ -20,6 +21,7 @@ export default function ShortenForm({ loading, showTitle = false, onShorten }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (loading) return;
     setValidationError(null);
 
     const urlErr = validateDestinationUrlInput(url);
@@ -74,109 +76,103 @@ export default function ShortenForm({ loading, showTitle = false, onShorten }) {
 
   return (
     <form onSubmit={handleSubmit} noValidate>
-      <div className="form-group">
-        <label htmlFor="url">Destination URL</label>
-        <input
-          id="url"
-          type="url"
-          placeholder="https://example.com/very-long-url-path"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          disabled={loading}
-          required
-        />
-      </div>
+      <Input
+        id="url"
+        type="url"
+        label="Destination URL"
+        placeholder="https://example.com/very-long-url-path"
+        value={url}
+        onChange={(e) => setUrl(e.target.value)}
+        disabled={loading}
+        required
+      />
 
       {showTitle && (
-        <div className="form-group">
-          <label htmlFor="link-title">
-            Link Title <span className="label-optional">(optional)</span>
-          </label>
-          <input
-            id="link-title"
-            type="text"
-            placeholder="e.g. Documentation Homepage"
-            maxLength={MAX_TITLE_LENGTH}
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            disabled={loading}
-          />
-        </div>
+        <Input
+          id="link-title"
+          type="text"
+          label="Link Title"
+          optional
+          placeholder="e.g. Documentation Homepage"
+          maxLength={MAX_TITLE_LENGTH}
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          disabled={loading}
+        />
       )}
 
       <div className="form-row">
-        <div className="form-group">
-          <label htmlFor="custom-alias">
-            Custom Alias <span className="label-optional">(optional)</span>
+        <div className="ui-field">
+          <label htmlFor="custom-alias" className="ui-label">
+            <span>Custom Alias</span>
+            <span className="ui-label-optional">(optional)</span>
           </label>
           <input
             id="custom-alias"
             type="text"
+            className={`ui-input ${aliasInlineHint ? "ui-input-error" : ""}`}
             placeholder="e.g. my-link-2026"
             maxLength={ALIAS_MAX_LENGTH}
             value={customAlias}
             onChange={(e) => setCustomAlias(e.target.value)}
             disabled={loading}
             aria-describedby="alias-help"
+            aria-invalid={aliasInlineHint ? "true" : undefined}
           />
-          <div id="alias-help" className="field-hint">
-            3–32 chars (A–Z, a–z, 0–9, &apos;-&apos;, &apos;_&apos;; case-sensitive).
+          <div id="alias-help" className={aliasInlineHint ? "ui-field-error field-error" : "ui-hint"}>
+            {aliasInlineHint || "3–32 chars (A–Z, a–z, 0–9, '-', '_'; case-sensitive)."}
           </div>
-          {aliasInlineHint && (
-            <div className="field-error" role="alert">
-              {aliasInlineHint}
-            </div>
-          )}
         </div>
 
-        <div className="form-group">
-          <label htmlFor="expiry">Expiration Period</label>
-          <select
-            id="expiry"
-            value={expiryPreset}
-            onChange={(e) => setExpiryPreset(e.target.value)}
-            disabled={loading}
-          >
-            <option value="">Never expires</option>
-            <option value="60">1 hour</option>
-            <option value="1440">24 hours</option>
-            <option value="10080">7 days</option>
-            <option value="43200">30 days</option>
-            <option value="custom">Custom duration</option>
-          </select>
-        </div>
+        <Select
+          id="expiry"
+          label="Expiration Period"
+          value={expiryPreset}
+          onChange={(e) => setExpiryPreset(e.target.value)}
+          disabled={loading}
+        >
+          <option value="">Never expires</option>
+          <option value="60">1 hour</option>
+          <option value="1440">24 hours</option>
+          <option value="10080">7 days</option>
+          <option value="43200">30 days</option>
+          <option value="custom">Custom duration...</option>
+        </Select>
       </div>
 
       {expiryPreset === "custom" && (
-        <div className="form-group">
-          <label htmlFor="custom-expiry-minutes">Custom Expiration (minutes)</label>
-          <input
-            id="custom-expiry-minutes"
-            type="number"
-            min={1}
-            max={MAX_EXPIRATION_MINUTES}
-            step={1}
-            placeholder={`1 to ${MAX_EXPIRATION_MINUTES}`}
-            value={customMinutes}
-            onChange={(e) => setCustomMinutes(e.target.value)}
-            disabled={loading}
-            aria-describedby="custom-expiry-help"
-          />
-          <div id="custom-expiry-help" className="field-hint">
-            Maximum {MAX_EXPIRATION_MINUTES.toLocaleString()} minutes (1 year).
-          </div>
-        </div>
+        <Input
+          id="custom-expiry-minutes"
+          type="number"
+          label="Custom Expiration (minutes)"
+          min={1}
+          max={MAX_EXPIRATION_MINUTES}
+          step={1}
+          placeholder={`1 to ${MAX_EXPIRATION_MINUTES} (1 year)`}
+          hint="Maximum 525,600 minutes (365 days)."
+          value={customMinutes}
+          onChange={(e) => setCustomMinutes(e.target.value)}
+          disabled={loading}
+          required
+        />
       )}
 
-      <button type="submit" className="submit-btn" disabled={loading}>
-        <Link2 size={18} />
-        {loading ? "Generating..." : "Shorten URL"}
-      </button>
+      <Button
+        type="submit"
+        variant="primary"
+        size="lg"
+        fullWidth
+        className="submit-btn"
+        disabled={loading}
+      >
+        <Link2 size={18} aria-hidden="true" />
+        <span>{loading ? "Shortening..." : "Shorten URL"}</span>
+      </Button>
 
       {validationError && (
-        <div className="error-banner" role="alert">
+        <Alert variant="error" className="mt-4">
           {validationError}
-        </div>
+        </Alert>
       )}
     </form>
   );

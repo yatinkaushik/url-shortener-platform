@@ -1,39 +1,80 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  Activity,
   BarChart3,
   Check,
+  Clock,
   Copy,
   Edit3,
   ExternalLink,
+  FolderKanban,
+  LayoutDashboard,
+  Link2,
+  MousePointerClick,
   PauseCircle,
   PlayCircle,
   Plus,
   QrCode,
   Search,
   Trash2,
+  Users,
 } from "lucide-react";
 import {
   ApiError,
   createShortUrl,
   deleteOwnedLink,
+  fetchAnalyticsOverview,
   fetchOwnedLinks,
   updateOwnedLink,
 } from "../api/urlShortenerApi";
 import { useAuth } from "../context/authState";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import {
   MAX_EXPIRATION_MINUTES,
   MAX_TITLE_LENGTH,
+  formatClicksCount,
   formatExpirationDateTime,
   validateCustomExpirationInput,
   validateDestinationUrlInput,
   validateTitleInput,
 } from "../utils/validation";
+import AnalyticsTrendChart from "./AnalyticsTrendChart";
 import QRPreview from "./QRPreview";
 import ShortenForm from "./ShortenForm";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  ConfirmationDialog,
+  DataTable,
+  Dialog,
+  EmptyState,
+  Input,
+  PageHeader,
+  Pagination,
+  SearchInput,
+  Select,
+  Skeleton,
+  StatCard,
+} from "./ui";
 
-export default function DashboardPage({ onNavigate }) {
+function getStatusBadgeTone(status) {
+  if (status === "active") return "active";
+  if (status === "expired") return "danger";
+  return "warning";
+}
+
+function getLegacyStatusClass(status) {
+  if (status === "active") return "badge-permanent";
+  if (status === "expired") return "badge-expired";
+  return "badge-deactivated";
+}
+
+export default function DashboardPage({ mode = "overview", onNavigate, onNotify }) {
   const { authenticated, loading: authLoading, csrfToken, ensureCsrf, handleSessionExpired } =
     useAuth();
+  const isMobile = useMediaQuery("(max-width: 767px)");
 
   const [linksData, setLinksData] = useState({
     items: [],
@@ -46,6 +87,9 @@ export default function DashboardPage({ onNavigate }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  const [overviewAnalytics, setOverviewAnalytics] = useState(null);
+  const [analyticsDegraded, setAnalyticsDegraded] = useState(false);
+
   const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -56,15 +100,15 @@ export default function DashboardPage({ onNavigate }) {
   const [creating, setCreating] = useState(false);
 
   const [copiedCode, setCopiedCode] = useState(null);
-  const [qrOpenCode, setQrOpenCode] = useState(null);
-  const [editingCode, setEditingCode] = useState(null);
+  const [qrItem, setQrItem] = useState(null);
+  const [editingItem, setEditingItem] = useState(null);
   const [editTitle, setEditTitle] = useState("");
   const [editUrl, setEditUrl] = useState("");
   const [editExpiryMode, setEditExpiryMode] = useState("unchanged");
   const [editCustomMinutes, setEditCustomMinutes] = useState("");
   const [editError, setEditError] = useState(null);
   const [actionBusyCode, setActionBusyCode] = useState(null);
-  const [confirmDeleteCode, setConfirmDeleteCode] = useState(null);
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState(null);
 
   useEffect(() => {
     if (!authLoading && !authenticated) {
@@ -134,12 +178,40 @@ export default function DashboardPage({ onNavigate }) {
     };
   }, [authenticated, handleSessionExpired, onNavigate, page, searchQuery, sortOption, statusFilter]);
 
+  useEffect(() => {
+    if (!authenticated || mode !== "overview") return undefined;
+    let active = true;
+    fetchAnalyticsOverview({ granularity: "day", includeBots: true })
+      .then((res) => {
+        if (active) {
+          setOverviewAnalytics(res);
+          setAnalyticsDegraded(false);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setOverviewAnalytics(null);
+          setAnalyticsDegraded(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [authenticated, mode]);
+
   if (authLoading || !authenticated) {
-    return <p className="loading-state">Checking authentication...</p>;
+    return (
+      <div className="page-loading-stack" aria-label="Checking authentication">
+        <Skeleton variant="card" />
+        <Skeleton variant="row" />
+        <Skeleton variant="row" />
+      </div>
+    );
   }
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
+    setLoading(true);
     setPage(1);
     setSearchQuery(searchInput);
   };
@@ -152,6 +224,7 @@ export default function DashboardPage({ onNavigate }) {
       await createShortUrl({ url, expiresInMinutes, customAlias, title, csrfToken: token });
       setShowCreateForm(false);
       setPage(1);
+      onNotify?.("Short link created and added to your account.");
       await loadLinks();
       return true;
     } catch (err) {
@@ -168,7 +241,7 @@ export default function DashboardPage({ onNavigate }) {
   };
 
   const startEditing = (item) => {
-    setEditingCode(item.short_code);
+    setEditingItem(item);
     setEditTitle(item.title || "");
     setEditUrl(item.original_url);
     setEditExpiryMode("unchanged");
@@ -176,8 +249,10 @@ export default function DashboardPage({ onNavigate }) {
     setEditError(null);
   };
 
-  const handleEditSubmit = async (e, shortCode) => {
+  const handleEditSubmit = async (e) => {
     e.preventDefault();
+    if (!editingItem) return;
+    const shortCode = editingItem.short_code;
     setEditError(null);
 
     const urlErr = validateDestinationUrlInput(editUrl);
@@ -213,7 +288,8 @@ export default function DashboardPage({ onNavigate }) {
     try {
       const token = csrfToken || (await ensureCsrf());
       await updateOwnedLink(shortCode, patch, { csrfToken: token });
-      setEditingCode(null);
+      setEditingItem(null);
+      onNotify?.(`Updated /${shortCode}.`);
       await loadLinks();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -221,22 +297,26 @@ export default function DashboardPage({ onNavigate }) {
         onNavigate("/login");
         return;
       }
-      setEditError(err?.message || "Failed to update link.");
+      setEditError(err?.message || "Unable to update link.");
     } finally {
       setActionBusyCode(null);
     }
   };
 
   const handleToggleActive = async (item) => {
-    const nextActive = item.status === "deactivated";
     setActionBusyCode(item.short_code);
     setError(null);
     try {
       const token = csrfToken || (await ensureCsrf());
       await updateOwnedLink(
         item.short_code,
-        { is_active: nextActive },
+        { is_active: item.status === "deactivated" },
         { csrfToken: token }
+      );
+      onNotify?.(
+        item.status === "deactivated"
+          ? `Reactivated /${item.short_code}.`
+          : `Deactivated /${item.short_code}.`
       );
       await loadLinks();
     } catch (err) {
@@ -245,19 +325,21 @@ export default function DashboardPage({ onNavigate }) {
         onNavigate("/login");
         return;
       }
-      setError(err?.message || "Failed to update link state.");
+      setError(err?.message || "Unable to update link status.");
     } finally {
       setActionBusyCode(null);
     }
   };
 
-  const handleDelete = async (shortCode) => {
-    setActionBusyCode(shortCode);
+  const handleDelete = async (item) => {
+    if (!item) return;
+    setActionBusyCode(item.short_code);
     setError(null);
     try {
       const token = csrfToken || (await ensureCsrf());
-      await deleteOwnedLink(shortCode, { csrfToken: token });
-      setConfirmDeleteCode(null);
+      await deleteOwnedLink(item.short_code, { csrfToken: token });
+      setConfirmDeleteItem(null);
+      onNotify?.(`Deleted /${item.short_code}.`);
       await loadLinks();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -265,7 +347,7 @@ export default function DashboardPage({ onNavigate }) {
         onNavigate("/login");
         return;
       }
-      setError(err?.message || "Failed to delete link.");
+      setError(err?.message || "Unable to delete link.");
     } finally {
       setActionBusyCode(null);
     }
@@ -278,78 +360,141 @@ export default function DashboardPage({ onNavigate }) {
       }
       await navigator.clipboard.writeText(item.short_url);
       setCopiedCode(item.short_code);
+      onNotify?.(`Copied ${item.short_url} to clipboard.`);
       setTimeout(() => setCopiedCode(null), 2000);
     } catch {
-      setError("Could not copy automatically. Please copy the link manually.");
+      setError("Could not copy link automatically.");
     }
   };
 
   const { counts } = linksData;
+  const isOverview = mode === "overview";
 
   return (
     <section aria-labelledby="dashboard-heading">
-      <div className="dashboard-header">
-        <div>
-          <h1 id="dashboard-heading">My Links Dashboard</h1>
-          <p className="field-hint">
-            Account-owned links are stored privately in your account, separate from browser-local
-            guest history. Deleting an owned link permanently disables redirects and keeps its
-            alias reserved.
-          </p>
-        </div>
+      <PageHeader
+        id="dashboard-heading"
+        icon={isOverview ? LayoutDashboard : FolderKanban}
+        title={isOverview ? "My Links Dashboard" : "My Links"}
+        description="Account-owned links are stored privately in your account, separate from browser-local guest history. Deleting an owned link permanently disables redirects and keeps its alias reserved."
+        actions={
+          <>
+            {isOverview && (
+              <Button size="sm" onClick={() => onNavigate("/analytics")}>
+                <BarChart3 size={15} aria-hidden="true" />
+                <span>Full Analytics</span>
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setShowCreateForm((v) => !v)}
+            >
+              <Plus size={15} aria-hidden="true" />
+              <span>{showCreateForm ? "Close" : "New Link"}</span>
+            </Button>
+          </>
+        }
+      />
 
-        <button
-          type="button"
-          className="action-btn primary-action-btn"
-          onClick={() => setShowCreateForm((v) => !v)}
-        >
-          <Plus size={15} />
-          {showCreateForm ? "Close" : "New Link"}
-        </button>
-      </div>
+      {isOverview && (
+        <>
+          <div className="stats-grid stats-grid-overview" aria-label="Owned link summary">
+            <StatCard label="Total Links" value={counts.total} icon={Link2} />
+            <StatCard label="Active" value={counts.active} tone="active" icon={Activity} />
+            <StatCard label="Expired" value={counts.expired} tone="danger" icon={Clock} />
+            <StatCard
+              label="Deactivated"
+              value={counts.deactivated}
+              tone="warning"
+              icon={PauseCircle}
+            />
+            {overviewAnalytics && (
+              <>
+                <StatCard
+                  label="7d Redirects"
+                  value={overviewAnalytics.total_clicks}
+                  hint={`${overviewAnalytics.retention_days}d event retention (~1–5s ingest delay)`}
+                  icon={MousePointerClick}
+                />
+                <StatCard
+                  label="7d Est. Unique"
+                  value={overviewAnalytics.estimated_unique_visitors}
+                  hint="Daily UTC-rotated HMAC upper bound"
+                  icon={Users}
+                />
+              </>
+            )}
+          </div>
 
-      <div className="stats-grid" aria-label="Owned link summary">
-        <div className="stat-card">
-          <span className="stat-label">Total</span>
-          <strong className="stat-value">{counts.total}</strong>
-        </div>
-        <div className="stat-card">
-          <span className="stat-label">Active</span>
-          <strong className="stat-value stat-active">{counts.active}</strong>
-        </div>
-        <div className="stat-card">
-          <span className="stat-label">Expired</span>
-          <strong className="stat-value stat-expired">{counts.expired}</strong>
-        </div>
-        <div className="stat-card">
-          <span className="stat-label">Deactivated</span>
-          <strong className="stat-value stat-deactivated">{counts.deactivated}</strong>
-        </div>
-      </div>
+          {analyticsDegraded && (
+            <Alert variant="warning">
+              Recent analytics summary is currently unavailable; link creation and management
+              continue normally.
+            </Alert>
+          )}
+
+          {overviewAnalytics && overviewAnalytics.total_clicks > 0 && (
+            <div className="overview-analytics-grid">
+              <AnalyticsTrendChart
+                timeseries={overviewAnalytics.timeseries}
+                granularity={overviewAnalytics.granularity}
+                title="7-Day Redirect Activity"
+                compact
+              />
+
+              <Card>
+                <h2 className="section-title">Top Performing Links (7d)</h2>
+                {overviewAnalytics.top_links.length === 0 ? (
+                  <p className="ui-hint">No link clicks recorded yet in the selected period.</p>
+                ) : (
+                  <ul className="breakdown-list">
+                    {overviewAnalytics.top_links.slice(0, 5).map((item) => (
+                      <li key={item.short_code} className="breakdown-item">
+                        <div className="breakdown-label-row">
+                          <button
+                            type="button"
+                            className="link-inline-btn"
+                            onClick={() => onNavigate(`/analytics/${item.short_code}`)}
+                          >
+                            /{item.short_code}
+                          </button>
+                          <span className="breakdown-meta">
+                            {formatClicksCount(item.clicks)} ({item.estimated_unique_visitors} est.
+                            unique)
+                          </span>
+                        </div>
+                        {item.title && <div className="ui-hint">{item.title}</div>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Card>
+            </div>
+          )}
+        </>
+      )}
 
       {showCreateForm && (
-        <div className="account-block">
+        <Card className="mb-4">
+          <h2 className="section-title mb-4">Create Account Link</h2>
           <ShortenForm loading={creating} showTitle={true} onShorten={handleCreateOwned} />
-        </div>
+        </Card>
       )}
 
       <form className="filter-bar" onSubmit={handleSearchSubmit}>
         <div className="search-input-wrap">
-          <label htmlFor="dashboard-search" className="sr-only">
-            Search links
-          </label>
-          <input
+          <SearchInput
             id="dashboard-search"
-            type="search"
-            maxLength={100}
+            label="Search links"
             placeholder="Search by title, alias, or destination..."
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
           />
-          <button type="submit" className="action-btn">
-            <Search size={14} />
-            Search
-          </button>
+          <Button type="submit">
+            <Search size={14} aria-hidden="true" />
+            <span>Search</span>
+          </Button>
         </div>
 
         <div className="filter-selects">
@@ -358,8 +503,10 @@ export default function DashboardPage({ onNavigate }) {
           </label>
           <select
             id="dashboard-status"
+            className="ui-select"
             value={statusFilter}
             onChange={(e) => {
+              setLoading(true);
               setStatusFilter(e.target.value);
               setPage(1);
             }}
@@ -375,8 +522,10 @@ export default function DashboardPage({ onNavigate }) {
           </label>
           <select
             id="dashboard-sort"
+            className="ui-select"
             value={sortOption}
             onChange={(e) => {
+              setLoading(true);
               setSortOption(e.target.value);
               setPage(1);
             }}
@@ -390,30 +539,33 @@ export default function DashboardPage({ onNavigate }) {
       </form>
 
       {error && (
-        <div className="error-banner" role="alert">
+        <Alert variant="error" className="mt-4">
           {error}
-        </div>
+        </Alert>
       )}
 
       {loading ? (
-        <p className="loading-state">Loading your links...</p>
+        <div className="page-loading-stack" aria-label="Loading your links">
+          <Skeleton variant="row" />
+          <Skeleton variant="row" />
+          <Skeleton variant="row" />
+        </div>
       ) : linksData.items.length === 0 ? (
-        <p className="history-empty">
-          No owned links match the current filter. Create one using &ldquo;New Link&rdquo; or from
-          the Shorten page while signed in.
-        </p>
-      ) : (
+        <EmptyState
+          icon={Link2}
+          title={searchQuery || statusFilter !== "all" ? "No matching links" : "No owned links yet"}
+          description="No owned links match the current filter. Create one using New Link or from the Shorten page while signed in."
+          action={
+            <Button size="sm" variant="primary" onClick={() => setShowCreateForm(true)}>
+              <Plus size={14} aria-hidden="true" />
+              Create short link
+            </Button>
+          }
+        />
+      ) : isMobile ? (
         <ul className="history-list" aria-label="Owned short links">
           {linksData.items.map((item) => {
             const busy = actionBusyCode === item.short_code;
-            const isEditing = editingCode === item.short_code;
-            const statusClass =
-              item.status === "active"
-                ? "badge-permanent"
-                : item.status === "expired"
-                ? "badge-expired"
-                : "badge-deactivated";
-
             return (
               <li key={item.short_code} className="history-item">
                 <div className="history-item-top">
@@ -421,11 +573,16 @@ export default function DashboardPage({ onNavigate }) {
                     {item.title && <div className="link-item-title">{item.title}</div>}
                     <div className="history-short-url">{item.short_url}</div>
                   </div>
-                  <span className={`badge ${statusClass}`}>{item.status}</span>
+                  <Badge
+                    tone={getStatusBadgeTone(item.status)}
+                    className={getLegacyStatusClass(item.status)}
+                  >
+                    {item.status}
+                  </Badge>
                 </div>
 
                 <div className="history-dest">{item.original_url}</div>
-                <div className="field-hint">
+                <div className="ui-hint">
                   Created: {formatExpirationDateTime(item.created_at)}
                   {item.expires_at
                     ? ` · Expires: ${formatExpirationDateTime(item.expires_at)}`
@@ -433,220 +590,277 @@ export default function DashboardPage({ onNavigate }) {
                 </div>
 
                 <div className="history-item-actions">
-                  <button type="button" className="action-btn" onClick={() => handleCopy(item)}>
-                    {copiedCode === item.short_code ? <Check size={14} /> : <Copy size={14} />}
+                  <Button size="sm" copied={copiedCode === item.short_code} onClick={() => handleCopy(item)}>
+                    {copiedCode === item.short_code ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                     {copiedCode === item.short_code ? "Copied" : "Copy"}
-                  </button>
-
+                  </Button>
                   <a
                     href={item.short_url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="action-btn"
+                    className="ui-btn ui-btn-sm"
                   >
-                    <ExternalLink size={14} />
+                    <ExternalLink size={14} aria-hidden="true" />
                     Open
                   </a>
-
-                  <button
-                    type="button"
-                    className="action-btn"
-                    onClick={() =>
-                      setQrOpenCode((prev) => (prev === item.short_code ? null : item.short_code))
-                    }
-                  >
-                    <QrCode size={14} />
+                  <Button size="sm" onClick={() => setQrItem(item)}>
+                    <QrCode size={14} aria-hidden="true" />
                     QR
-                  </button>
-
-                  <button
-                    type="button"
-                    className="action-btn"
-                    onClick={() => onNavigate(`/analytics/${item.short_code}`)}
-                  >
-                    <BarChart3 size={14} />
+                  </Button>
+                  <Button size="sm" onClick={() => onNavigate(`/analytics/${item.short_code}`)}>
+                    <BarChart3 size={14} aria-hidden="true" />
                     Analytics
-                  </button>
-
-                  <button type="button" className="action-btn" onClick={() => startEditing(item)}>
-                    <Edit3 size={14} />
+                  </Button>
+                  <Button size="sm" onClick={() => startEditing(item)}>
+                    <Edit3 size={14} aria-hidden="true" />
                     Edit
-                  </button>
-
-                  <button
-                    type="button"
-                    className="action-btn"
-                    disabled={busy}
-                    onClick={() => handleToggleActive(item)}
-                  >
+                  </Button>
+                  <Button size="sm" disabled={busy} onClick={() => handleToggleActive(item)}>
                     {item.status === "deactivated" ? (
                       <>
-                        <PlayCircle size={14} />
+                        <PlayCircle size={14} aria-hidden="true" />
                         Reactivate
                       </>
                     ) : (
                       <>
-                        <PauseCircle size={14} />
+                        <PauseCircle size={14} aria-hidden="true" />
                         Deactivate
                       </>
                     )}
-                  </button>
-
-                  {confirmDeleteCode === item.short_code ? (
-                    <span className="confirm-clear-group">
-                      <button
-                        type="button"
-                        className="action-btn danger-btn"
-                        disabled={busy}
-                        onClick={() => handleDelete(item.short_code)}
-                      >
-                        Confirm delete
-                      </button>
-                      <button
-                        type="button"
-                        className="action-btn"
-                        disabled={busy}
-                        onClick={() => setConfirmDeleteCode(null)}
-                      >
-                        Cancel
-                      </button>
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="action-btn danger-btn"
-                      disabled={busy}
-                      onClick={() => setConfirmDeleteCode(item.short_code)}
-                    >
-                      <Trash2 size={14} />
-                      Delete
-                    </button>
-                  )}
-                </div>
-
-                {qrOpenCode === item.short_code && (
-                  <QRPreview
-                    key={item.short_url}
-                    shortUrl={item.short_url}
-                    shortCode={item.short_code}
-                    onStatusError={setError}
-                  />
-                )}
-
-                {isEditing && (
-                  <form
-                    className="edit-link-form"
-                    onSubmit={(e) => handleEditSubmit(e, item.short_code)}
-                    noValidate
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={busy}
+                    onClick={() => setConfirmDeleteItem(item)}
                   >
-                    <div className="form-group">
-                      <label htmlFor={`edit-title-${item.short_code}`}>Title (optional)</label>
-                      <input
-                        id={`edit-title-${item.short_code}`}
-                        type="text"
-                        maxLength={MAX_TITLE_LENGTH}
-                        value={editTitle}
-                        onChange={(e) => setEditTitle(e.target.value)}
-                        disabled={busy}
-                      />
-                    </div>
-
-                    <div className="form-group">
-                      <label htmlFor={`edit-url-${item.short_code}`}>Destination URL</label>
-                      <input
-                        id={`edit-url-${item.short_code}`}
-                        type="url"
-                        value={editUrl}
-                        onChange={(e) => setEditUrl(e.target.value)}
-                        disabled={busy}
-                        required
-                      />
-                    </div>
-
-                    <div className="form-group">
-                      <label htmlFor={`edit-expiry-${item.short_code}`}>Expiration</label>
-                      <select
-                        id={`edit-expiry-${item.short_code}`}
-                        value={editExpiryMode}
-                        onChange={(e) => setEditExpiryMode(e.target.value)}
-                        disabled={busy}
-                      >
-                        <option value="unchanged">Keep current expiration</option>
-                        <option value="never">Never expires</option>
-                        <option value="60">1 hour from now</option>
-                        <option value="1440">24 hours from now</option>
-                        <option value="10080">7 days from now</option>
-                        <option value="custom">Custom minutes from now</option>
-                      </select>
-                    </div>
-
-                    {editExpiryMode === "custom" && (
-                      <div className="form-group">
-                        <label htmlFor={`edit-custom-exp-${item.short_code}`}>
-                          Custom minutes (1 to {MAX_EXPIRATION_MINUTES})
-                        </label>
-                        <input
-                          id={`edit-custom-exp-${item.short_code}`}
-                          type="number"
-                          min={1}
-                          max={MAX_EXPIRATION_MINUTES}
-                          value={editCustomMinutes}
-                          onChange={(e) => setEditCustomMinutes(e.target.value)}
-                          disabled={busy}
-                        />
-                      </div>
-                    )}
-
-                    {editError && (
-                      <div className="error-banner" role="alert">
-                        {editError}
-                      </div>
-                    )}
-
-                    <div className="history-item-actions">
-                      <button type="submit" className="action-btn primary-action-btn" disabled={busy}>
-                        {busy ? "Saving..." : "Save changes"}
-                      </button>
-                      <button
-                        type="button"
-                        className="action-btn"
-                        disabled={busy}
-                        onClick={() => setEditingCode(null)}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
-                )}
+                    <Trash2 size={14} aria-hidden="true" />
+                    Delete
+                  </Button>
+                </div>
               </li>
             );
           })}
         </ul>
+      ) : (
+        <DataTable
+          ariaLabel="Owned short links"
+          caption="Account-owned short links"
+          columns={[
+            { key: "link", label: "Short Link" },
+            { key: "dest", label: "Destination" },
+            { key: "status", label: "Status" },
+            { key: "dates", label: "Dates" },
+            { key: "actions", label: "Actions" },
+          ]}
+        >
+          {linksData.items.map((item) => {
+            const busy = actionBusyCode === item.short_code;
+            return (
+              <tr key={item.short_code}>
+                <td>
+                  {item.title && <div className="link-item-title">{item.title}</div>}
+                  <a
+                    href={item.short_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="table-short-url"
+                  >
+                    {item.short_url}
+                  </a>
+                </td>
+                <td>
+                  <span className="table-dest" title={item.original_url}>
+                    {item.original_url}
+                  </span>
+                </td>
+                <td>
+                  <Badge
+                    tone={getStatusBadgeTone(item.status)}
+                    className={getLegacyStatusClass(item.status)}
+                  >
+                    {item.status}
+                  </Badge>
+                </td>
+                <td>
+                  <div className="ui-hint">Created: {formatExpirationDateTime(item.created_at)}</div>
+                  <div className="ui-hint">
+                    {item.expires_at
+                      ? `Expires: ${formatExpirationDateTime(item.expires_at)}`
+                      : "Permanent"}
+                  </div>
+                </td>
+                <td>
+                  <div className="table-actions">
+                    <Button
+                      size="sm"
+                      copied={copiedCode === item.short_code}
+                      onClick={() => handleCopy(item)}
+                    >
+                      {copiedCode === item.short_code ? (
+                        <Check size={13} aria-hidden="true" />
+                      ) : (
+                        <Copy size={13} aria-hidden="true" />
+                      )}
+                      <span>{copiedCode === item.short_code ? "Copied" : "Copy"}</span>
+                    </Button>
+                    <Button size="sm" onClick={() => setQrItem(item)}>
+                      <QrCode size={13} aria-hidden="true" />
+                      <span>QR</span>
+                    </Button>
+                    <Button size="sm" onClick={() => onNavigate(`/analytics/${item.short_code}`)}>
+                      <BarChart3 size={13} aria-hidden="true" />
+                      <span>Analytics</span>
+                    </Button>
+                    <Button size="sm" onClick={() => startEditing(item)}>
+                      <Edit3 size={13} aria-hidden="true" />
+                      <span>Edit</span>
+                    </Button>
+                    <Button size="sm" disabled={busy} onClick={() => handleToggleActive(item)}>
+                      {item.status === "deactivated" ? (
+                        <>
+                          <PlayCircle size={13} aria-hidden="true" />
+                          <span>Reactivate</span>
+                        </>
+                      ) : (
+                        <>
+                          <PauseCircle size={13} aria-hidden="true" />
+                          <span>Deactivate</span>
+                        </>
+                      )}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busy}
+                      onClick={() => setConfirmDeleteItem(item)}
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                      <span>Delete</span>
+                    </Button>
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </DataTable>
       )}
 
-      {linksData.total_pages > 1 && (
-        <div className="pagination-row" aria-label="Dashboard pagination">
-          <button
-            type="button"
-            className="action-btn"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-          >
-            Previous
-          </button>
-          <span className="field-hint">
-            Page {linksData.page} of {linksData.total_pages} ({linksData.total} matching)
-          </span>
-          <button
-            type="button"
-            className="action-btn"
-            disabled={page >= linksData.total_pages}
-            onClick={() => setPage((p) => p + 1)}
-          >
-            Next
-          </button>
-        </div>
-      )}
+      <Pagination
+        page={linksData.page}
+        totalPages={linksData.total_pages}
+        totalItems={linksData.total}
+        itemLabel="matching"
+        onPageChange={(nextPage) => {
+          setLoading(true);
+          setPage(nextPage);
+        }}
+      />
+
+      <Dialog
+        open={Boolean(qrItem)}
+        title={qrItem ? `QR Code for /${qrItem.short_code}` : "QR Code"}
+        description={qrItem ? `Share or download QR assets for ${qrItem.short_url}.` : ""}
+        onClose={() => setQrItem(null)}
+      >
+        {qrItem && (
+          <QRPreview
+            key={`dash-qr-${qrItem.short_url}`}
+            shortUrl={qrItem.short_url}
+            shortCode={qrItem.short_code}
+            large
+          />
+        )}
+      </Dialog>
+
+      <Dialog
+        open={Boolean(editingItem)}
+        title={editingItem ? `Edit /${editingItem.short_code}` : "Edit Link"}
+        description="Short codes are immutable. Update title, destination URL, or expiration window."
+        onClose={() => setEditingItem(null)}
+      >
+        {editingItem && (
+          <form onSubmit={handleEditSubmit} noValidate>
+            <Input
+              id={`edit-title-${editingItem.short_code}`}
+              label="Title"
+              optional
+              type="text"
+              maxLength={MAX_TITLE_LENGTH}
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              disabled={actionBusyCode === editingItem.short_code}
+            />
+
+            <Input
+              id={`edit-url-${editingItem.short_code}`}
+              label="Destination URL"
+              type="url"
+              value={editUrl}
+              onChange={(e) => setEditUrl(e.target.value)}
+              disabled={actionBusyCode === editingItem.short_code}
+              required
+            />
+
+            <Select
+              id={`edit-expiry-${editingItem.short_code}`}
+              label="Expiration"
+              value={editExpiryMode}
+              onChange={(e) => setEditExpiryMode(e.target.value)}
+              disabled={actionBusyCode === editingItem.short_code}
+            >
+              <option value="unchanged">Keep current expiration</option>
+              <option value="never">Never expires</option>
+              <option value="60">1 hour from now</option>
+              <option value="1440">24 hours from now</option>
+              <option value="10080">7 days from now</option>
+              <option value="custom">Custom minutes from now</option>
+            </Select>
+
+            {editExpiryMode === "custom" && (
+              <Input
+                id={`edit-custom-exp-${editingItem.short_code}`}
+                label={`Custom minutes (1 to ${MAX_EXPIRATION_MINUTES})`}
+                type="number"
+                min={1}
+                max={MAX_EXPIRATION_MINUTES}
+                value={editCustomMinutes}
+                onChange={(e) => setEditCustomMinutes(e.target.value)}
+                disabled={actionBusyCode === editingItem.short_code}
+              />
+            )}
+
+            {editError && <Alert variant="error">{editError}</Alert>}
+
+            <div className="ui-dialog-actions">
+              <Button
+                disabled={actionBusyCode === editingItem.short_code}
+                onClick={() => setEditingItem(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={actionBusyCode === editingItem.short_code}
+              >
+                {actionBusyCode === editingItem.short_code ? "Saving..." : "Save changes"}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Dialog>
+
+      <ConfirmationDialog
+        open={Boolean(confirmDeleteItem)}
+        title={confirmDeleteItem ? `Delete /${confirmDeleteItem.short_code}?` : "Delete link?"}
+        description="Deleting an owned link immediately stops redirects and keeps this alias permanently reserved against future reuse."
+        confirmLabel="Confirm delete"
+        destructive
+        busy={Boolean(confirmDeleteItem && actionBusyCode === confirmDeleteItem.short_code)}
+        onConfirm={() => handleDelete(confirmDeleteItem)}
+        onClose={() => setConfirmDeleteItem(null)}
+      />
     </section>
   );
 }

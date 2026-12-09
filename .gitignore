@@ -30,6 +30,7 @@ env/
 .pytest_cache/
 .coverage
 htmlcov/
+coverage/
 
 # IDE
 .vscode/

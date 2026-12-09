@@ -14,7 +14,7 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
   - `app/db/`: Connection pool & triple Redis clients (`connection.py`), versioned SQL migration runner (`migrate.py`), PostgreSQL URL, auth/session, and analytics repositories (`url_repository.py`, `auth_repository.py`, `analytics_repository.py`).
   - `app/schemas/` & `app/services/`: Request/response models (`url.py`, `auth.py`, `analytics.py`), business logic (`shortener.py`, `auth.py`, `analytics_ingest.py`, `analytics_query.py`), and positive + bounded negative caching (`cache.py`).
 - **Analytics Worker (`analytics-worker`)**: Non-root (`10001:10001`, read-only FS) asynchronous background consumer (`app/workers/analytics_worker.py`) connecting strictly as `shortener_worker` (`SELECT, INSERT, DELETE` on `click_events` only; zero access to `users`, `user_sessions`, or `urls`). Consumes `analytics:clicks` from `redis-analytics` in idempotent batches (`ON CONFLICT (event_id) DO NOTHING`), recovers crashed consumer entries (`XAUTOCLAIM`), routes poisoned messages to a bounded DLQ (`analytics:clicks:dlq`), and prunes events older than `ANALYTICS_RETENTION_DAYS` (supports `--once` and `--prune-only`).
-- **Frontend (`frontend`)**: Non-root (`101:101`, read-only FS) modular React 19 + Vite 8 SPA (`src/api/`, `src/components/`, `src/context/`, `src/hooks/`, `src/utils/`) supporting anonymous shortening, optional accounts (`/login`, `/register`, `/dashboard`, `/account`), personal link CRUD/filtering/pagination, owner-scoped click analytics (`/analytics`, `/analytics/:shortCode`) with zero-inline-style SVG trend charts & breakdowns + formula-safe CSV/JSON downloads, optional custom aliases (`3–32` chars), preset & custom expiration (`1–525600` min), client-side QR code preview/downloads (PNG & sanitized SVG), Web Share / clipboard sharing, and browser-local `localStorage` link history (`100`-entry cap, privacy opt-out, JSON/CSV export, separate from account-owned links).
+- **Frontend (`frontend`)**: Non-root (`101:101`, read-only FS) React 19 + Vite 8 SaaS SPA (`src/api/`, `src/components/`, `src/components/ui/`, `src/context/`, `src/hooks/`, `src/styles/`, `src/utils/`) supporting anonymous shortening, Light/Dark/System themes (`data-theme` + `prefers-color-scheme` + `localStorage` persistence with zero inline scripts or `[style]` attributes), collapsible authenticated workspace shell (`/dashboard`, `/links`, `/analytics`, `/analytics/:shortCode`, `/account`, `/settings`), responsive desktop `DataTable` + mobile card layout, accessible focus-trapped dialogs (`Dialog`, `ConfirmationDialog`), optional custom aliases (`3–32` chars), preset & custom expiration (`1–525600` min), client-side lazy-loaded QR generation/modal/downloads (PNG & sanitized SVG), interactive SVG analytics charts, formula-safe CSV/JSON exports, Web Share / clipboard sharing, and browser-local `localStorage` link history (`100`-entry cap, search filter, privacy opt-out, separate from account-owned links).
 - **PostgreSQL 17 (`postgres`), Cache Redis (`redis`), Rate-Limit Redis (`redis-ratelimit`), & Analytics Redis (`redis-analytics`)**: Isolated on `shortener_network` (no host ports). URL cache Redis uses `--maxmemory 128mb --maxmemory-policy allkeys-lru`; rate-limit Redis uses `--maxmemory 64mb --maxmemory-policy noeviction`; analytics stream Redis uses `--maxmemory 64mb --maxmemory-policy noeviction` with AOF persistence (`analytics_redis_data`) and capped `MAXLEN ~ 50000` streams so neither cache churn nor rate-limit pressure disrupts click buffering or redirect availability.
 
 ## Directory Structure
@@ -53,8 +53,10 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 │   └── src/
 │       ├── api/
 │       ├── components/
-│       ├── context/
+│       │   └── ui/             # Reusable accessible SaaS primitives & dialogs
+│       ├── context/            # AuthContext & ThemeContext (Light/Dark/System)
 │       ├── hooks/
+│       ├── styles/             # Semantic CSS tokens & component stylesheets
 │       ├── test/
 │       └── utils/
 ├── nginx/
@@ -91,7 +93,7 @@ docker compose up -d --build --wait
 docker compose ps
 
 # Access primary endpoints
-# Web UI:       http://localhost:8081  (/login, /register, /dashboard, /analytics, /account, /settings)
+# Web UI:       http://localhost:8081  (/login, /register, /dashboard, /links, /analytics, /account, /settings)
 # Health/Ready: http://localhost:8081/health (or /ready)
 # Liveness:     http://localhost:8081/live
 # Shorten API:  POST http://localhost:8081/api/v1/shorten

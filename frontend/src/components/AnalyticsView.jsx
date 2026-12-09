@@ -1,5 +1,14 @@
 import React, { useEffect, useState } from "react";
-import { ArrowLeft, BarChart3, Download } from "lucide-react";
+import {
+  ArrowLeft,
+  BarChart3,
+  Bot,
+  CalendarClock,
+  Download,
+  ExternalLink,
+  MousePointerClick,
+  Users,
+} from "lucide-react";
 import {
   ApiError,
   downloadAnalyticsExport,
@@ -8,118 +17,77 @@ import {
 } from "../api/urlShortenerApi";
 import { useAuth } from "../context/authState";
 import { triggerTextDownload } from "../utils/exportHistory";
-import { formatExpirationDateTime } from "../utils/validation";
+import { formatClicksCount, formatExpirationDateTime } from "../utils/validation";
+import AnalyticsTrendChart from "./AnalyticsTrendChart";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Checkbox,
+  EmptyState,
+  PageHeader,
+  Skeleton,
+  StatCard,
+} from "./ui";
 
-function computePresetDates(preset) {
+const PRESETS = [
+  { id: "24h", label: "Last 24h", days: 1, granularity: "hour" },
+  { id: "7d", label: "Last 7d", days: 7, granularity: "day" },
+  { id: "30d", label: "Last 30d", days: 30, granularity: "day" },
+  { id: "90d", label: "Last 90d", days: 90, granularity: "day" },
+];
+
+function computePresetDates(presetId) {
   const now = new Date();
-  const endStr = now.toISOString().slice(0, 10);
-  if (preset === "24h") {
-    const start24 = new Date(now.getTime() - 24 * 3600 * 1000);
+  const preset = PRESETS.find((p) => p.id === presetId) || PRESETS[1];
+  if (preset.id === "24h") {
+    const start = new Date(now.getTime() - 24 * 3600 * 1000);
     return {
-      startDate: start24.toISOString(),
+      startDate: start.toISOString(),
       endDate: now.toISOString(),
       granularity: "hour",
     };
   }
-  const daysBack = preset === "90d" ? 89 : preset === "30d" ? 29 : 6;
-  const startDt = new Date(now.getTime() - daysBack * 86400 * 1000);
+  const end = now.toISOString().slice(0, 10);
+  const startDt = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (preset.days - 1))
+  );
   return {
     startDate: startDt.toISOString().slice(0, 10),
-    endDate: endStr,
+    endDate: end,
     granularity: "day",
   };
 }
 
-function BreakdownSection({ title, items }) {
-  const maxClicks = items.length ? Math.max(...items.map((i) => i.clicks), 1) : 1;
+function BreakdownCard({ title, items }) {
+  const maxVal = items.length ? Math.max(...items.map((x) => x.clicks), 1) : 1;
   return (
-    <div className="analytics-card">
-      <h3>{title}</h3>
+    <Card>
+      <h2 className="section-title">{title}</h2>
       {items.length === 0 ? (
-        <p className="field-hint">No traffic recorded in this window.</p>
+        <p className="ui-hint">No data in this range.</p>
       ) : (
         <ul className="breakdown-list">
           {items.map((item) => (
-            <li key={item.name} className="breakdown-row">
-              <div className="breakdown-meta">
+            <li key={item.name} className="breakdown-item">
+              <div className="breakdown-label-row">
                 <span className="breakdown-name">{item.name}</span>
-                <span className="breakdown-count">
-                  {item.clicks} clicks ({item.estimated_unique_visitors} est. unique)
+                <span className="breakdown-meta">
+                  {formatClicksCount(item.clicks)} ({item.estimated_unique_visitors} est. unique)
                 </span>
               </div>
               <progress
                 className="breakdown-meter"
                 value={item.clicks}
-                max={maxClicks}
-                aria-label={`${item.name}: ${item.clicks} clicks`}
+                max={maxVal}
+                aria-label={`${item.name}: ${formatClicksCount(item.clicks)}`}
               />
             </li>
           ))}
         </ul>
       )}
-    </div>
-  );
-}
-
-function ClickTrendSvgChart({ series, granularity }) {
-  if (!series || series.length === 0) {
-    return <p className="field-hint">No trend buckets available for the selected range.</p>;
-  }
-  const width = 600;
-  const height = 160;
-  const padX = 16;
-  const padY = 16;
-  const plotW = width - padX * 2;
-  const plotH = height - padY * 2;
-  const maxClicks = Math.max(...series.map((p) => p.clicks), 1);
-  const slotW = plotW / series.length;
-  const barW = Math.max(2, slotW * 0.72);
-
-  return (
-    <div className="chart-wrap">
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="chart-svg"
-        role="img"
-        aria-label={`Click trend bar chart across ${series.length} ${granularity} buckets`}
-      >
-        <title>Click Trend ({granularity})</title>
-        <line
-          x1={padX}
-          y1={height - padY}
-          x2={width - padX}
-          y2={height - padY}
-          className="chart-axis"
-        />
-        {series.map((point, idx) => {
-          const barH = point.clicks > 0 ? Math.max(3, (point.clicks / maxClicks) * plotH) : 1;
-          const x = padX + idx * slotW + (slotW - barW) / 2;
-          const y = height - padY - barH;
-          const label = new Date(point.bucket_utc).toLocaleString([], {
-            dateStyle: "short",
-            timeStyle: granularity === "hour" ? "short" : undefined,
-          });
-          return (
-            <rect
-              key={point.bucket_utc}
-              x={x}
-              y={y}
-              width={barW}
-              height={barH}
-              rx={2}
-              className={point.clicks > 0 ? "chart-bar" : "chart-bar-empty"}
-            >
-              <title>{`${label}: ${point.clicks} clicks (${point.estimated_unique_visitors} est. unique)`}</title>
-            </rect>
-          );
-        })}
-      </svg>
-      <div className="chart-axis-labels">
-        <span>{formatExpirationDateTime(series[0].bucket_utc)}</span>
-        <span>Peak bucket: {Math.max(...series.map((p) => p.clicks), 0)} clicks</span>
-        <span>{formatExpirationDateTime(series[series.length - 1].bucket_utc)}</span>
-      </div>
-    </div>
+    </Card>
   );
 }
 
@@ -177,13 +145,18 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
   }, [appliedRange, authenticated, handleSessionExpired, includeBots, onNavigate, shortCode]);
 
   if (authLoading || !authenticated) {
-    return <p className="loading-state">Checking authentication...</p>;
+    return (
+      <div className="page-loading-stack" aria-label="Checking authentication">
+        <Skeleton variant="card" />
+        <Skeleton variant="row" />
+      </div>
+    );
   }
 
   const selectPreset = (nextPreset) => {
     setPreset(nextPreset);
-    setLoading(true);
     if (nextPreset !== "custom") {
+      setLoading(true);
       const next = computePresetDates(nextPreset);
       setCustomStart(next.startDate.slice(0, 10));
       setCustomEnd(next.endDate.slice(0, 10));
@@ -191,7 +164,7 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
     }
   };
 
-  const handleApplyCustom = (e) => {
+  const applyCustomRange = (e) => {
     e.preventDefault();
     if (!customStart || !customEnd) {
       setError("Please select both start and end dates.");
@@ -231,198 +204,245 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
 
   return (
     <section aria-labelledby="analytics-heading">
-      <div className="dashboard-header">
-        <div>
-          {shortCode && (
-            <button
-              type="button"
-              className="action-btn back-btn"
-              onClick={() => onNavigate("/analytics")}
+      {shortCode && (
+        <div className="mb-3">
+          <Button size="sm" onClick={() => onNavigate("/analytics")}>
+            <ArrowLeft size={14} aria-hidden="true" />
+            <span>All Link Analytics</span>
+          </Button>
+        </div>
+      )}
+
+      <PageHeader
+        id="analytics-heading"
+        icon={BarChart3}
+        title={shortCode ? `Analytics: /${shortCode}` : "Click Analytics Overview"}
+        description={`Processed asynchronously via Redis Streams (typical delay ~1–5s). Events are retained for ${data?.retention_days || 90} days; unique visitor estimates partition by UTC day.`}
+        actions={
+          <div className="export-actions">
+            <Button
+              size="sm"
+              disabled={exporting || loading || Boolean(error)}
+              onClick={() => handleExport("csv")}
             >
-              <ArrowLeft size={14} />
-              All Link Analytics
-            </button>
-          )}
-          <h1 id="analytics-heading">
-            <BarChart3 size={20} className="inline-icon" />{" "}
-            {shortCode ? `Analytics: /${shortCode}` : "Click Analytics Overview"}
-          </h1>
-          <p className="field-hint">
-            Processed asynchronously via Redis Streams (typical delay ~1–5s). Events are retained
-            for {data?.retention_days ?? 90} days; totals cover the selected retained range.
-          </p>
-        </div>
-
-        <div className="export-actions">
-          <button
-            type="button"
-            className="action-btn"
-            disabled={exporting || loading}
-            onClick={() => handleExport("csv")}
-          >
-            <Download size={14} />
-            Export CSV
-          </button>
-          <button
-            type="button"
-            className="action-btn"
-            disabled={exporting || loading}
-            onClick={() => handleExport("json")}
-          >
-            <Download size={14} />
-            Export JSON
-          </button>
-        </div>
-      </div>
-
-      <div className="analytics-controls">
-        <div className="date-preset-row" role="group" aria-label="Date range presets">
-          {[
-            ["24h", "Last 24h"],
-            ["7d", "Last 7d"],
-            ["30d", "Last 30d"],
-            ["90d", "Last 90d"],
-            ["custom", "Custom"],
-          ].map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              className={`action-btn ${preset === key ? "primary-action-btn" : ""}`}
-              onClick={() => selectPreset(key)}
+              <Download size={14} aria-hidden="true" />
+              <span>Export CSV</span>
+            </Button>
+            <Button
+              size="sm"
+              disabled={exporting || loading || Boolean(error)}
+              onClick={() => handleExport("json")}
             >
-              {label}
-            </button>
-          ))}
-        </div>
+              <Download size={14} aria-hidden="true" />
+              <span>Export JSON</span>
+            </Button>
+          </div>
+        }
+      />
 
-        <label className="toggle-label" htmlFor="analytics-include-bots">
-          <input
+      <Card subtle className="analytics-controls-card mb-4">
+        <div className="analytics-controls">
+          <div className="date-preset-row" role="group" aria-label="Date range presets">
+            {PRESETS.map((p) => (
+              <Button
+                key={p.id}
+                size="sm"
+                variant={preset === p.id ? "primary" : "default"}
+                className={preset === p.id ? "primary-action-btn" : ""}
+                onClick={() => selectPreset(p.id)}
+              >
+                {p.label}
+              </Button>
+            ))}
+            <Button
+              size="sm"
+              variant={preset === "custom" ? "primary" : "default"}
+              className={preset === "custom" ? "primary-action-btn" : ""}
+              onClick={() => selectPreset("custom")}
+            >
+              Custom
+            </Button>
+          </div>
+
+          <Checkbox
             id="analytics-include-bots"
-            type="checkbox"
+            label="Include detected bots / prefetch"
             checked={includeBots}
             onChange={(e) => {
               setLoading(true);
               setIncludeBots(e.target.checked);
             }}
           />
-          <span>Include detected bots / prefetch</span>
-        </label>
-      </div>
+        </div>
 
-      {preset === "custom" && (
-        <form className="filter-bar custom-range-form" onSubmit={handleApplyCustom}>
-          <div className="filter-selects">
-            <div>
-              <label htmlFor="analytics-start-date">Start Date (UTC)</label>
+        {preset === "custom" && (
+          <form className="custom-range-form mt-3" onSubmit={applyCustomRange}>
+            <div className="ui-field">
+              <label htmlFor="analytics-start-date" className="ui-label">
+                Start Date (UTC)
+              </label>
               <input
                 id="analytics-start-date"
                 type="date"
-                value={customStart.slice(0, 10)}
+                className="ui-input"
+                value={customStart}
                 onChange={(e) => setCustomStart(e.target.value)}
+                required
               />
             </div>
-            <div>
-              <label htmlFor="analytics-end-date">End Date (UTC)</label>
+            <div className="ui-field">
+              <label htmlFor="analytics-end-date" className="ui-label">
+                End Date (UTC)
+              </label>
               <input
                 id="analytics-end-date"
                 type="date"
-                value={customEnd.slice(0, 10)}
+                className="ui-input"
+                value={customEnd}
                 onChange={(e) => setCustomEnd(e.target.value)}
+                required
               />
             </div>
-          </div>
-          <button type="submit" className="action-btn primary-action-btn">
-            Apply Range
-          </button>
-        </form>
-      )}
+            <Button type="submit" variant="primary" size="sm" className="primary-action-btn">
+              Apply Range
+            </Button>
+          </form>
+        )}
+      </Card>
 
-      {error && (
-        <div className="error-banner" role="alert">
-          {error}
-        </div>
-      )}
+      {error && <Alert variant="error">{error}</Alert>}
 
       {loading ? (
-        <p className="loading-state">Loading analytics...</p>
+        <div className="page-loading-stack" aria-label="Loading analytics">
+          <div className="stats-grid">
+            <Skeleton variant="card" />
+            <Skeleton variant="card" />
+            <Skeleton variant="card" />
+            <Skeleton variant="card" />
+          </div>
+          <Skeleton variant="card" />
+        </div>
       ) : data ? (
         <>
-          <div className="stats-grid" aria-label="Analytics summary">
-            <div className="stat-card">
-              <span className="stat-label">Total Redirects</span>
-              <strong className="stat-value" data-testid="analytics-total-clicks">
-                {data.total_clicks}
-              </strong>
-              <span className="field-hint">
-                {data.human_clicks} standard · {data.bot_clicks} bot/prefetch
-              </span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Est. Unique Visitors</span>
-              <strong className="stat-value stat-active" data-testid="analytics-unique-visitors">
-                {data.estimated_unique_visitors}
-              </strong>
-              <span className="field-hint">Daily-rotated HMAC estimate</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Daily Average</span>
-              <strong className="stat-value">{data.daily_average_clicks}</strong>
-              <span className="field-hint">Clicks / day</span>
-            </div>
-            <div className="stat-card">
-              <span className="stat-label">Peak {data.granularity === "hour" ? "Hour" : "Day"}</span>
-              <strong className="stat-value">{data.peak_bucket ? data.peak_bucket.clicks : 0}</strong>
-              <span className="field-hint">
-                {data.peak_bucket ? formatExpirationDateTime(data.peak_bucket.bucket_utc) : "No traffic"}
-              </span>
-            </div>
-          </div>
-
-          <div className="analytics-card trend-card">
-            <h2>Click Trend ({data.granularity === "hour" ? "Hourly" : "Daily"})</h2>
-            <ClickTrendSvgChart series={data.timeseries} granularity={data.granularity} />
-          </div>
-
-          {data.total_clicks === 0 && (
-            <div className="info-banner" role="status">
-              No eligible redirects have been recorded for this window yet. Note: missing, expired,
-              deactivated, deleted, and HEAD requests are excluded, and privacy policies may omit
-              referrer headers.
-            </div>
+          {shortCode && (
+            <Card className="mb-4">
+              <div className="history-item-top">
+                <div>
+                  {data.title && <div className="link-item-title">{data.title}</div>}
+                  <a
+                    href={data.short_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="table-short-url"
+                  >
+                    {data.short_url} <ExternalLink size={13} className="inline-icon" aria-hidden="true" />
+                  </a>
+                </div>
+                <Badge
+                  tone={
+                    data.status === "active"
+                      ? "active"
+                      : data.status === "expired"
+                        ? "danger"
+                        : "warning"
+                  }
+                >
+                  {data.status}
+                </Badge>
+              </div>
+            </Card>
           )}
 
-          <div className="analytics-grid">
-            <BreakdownSection title="Referrer Hosts" items={data.referrers} />
-            <BreakdownSection title="Device Categories" items={data.devices} />
-            <BreakdownSection title="Browsers" items={data.browsers} />
-            <BreakdownSection title="Operating Systems" items={data.operating_systems} />
+          <div className="stats-grid">
+            <StatCard
+              label="Total Redirects"
+              value={data.total_clicks}
+              valueTestId="analytics-total-clicks"
+              hint={`${data.human_clicks} standard · ${data.bot_clicks} bot/prefetch`}
+              icon={MousePointerClick}
+            />
+            <StatCard
+              label="Est. Unique Visitors"
+              value={data.estimated_unique_visitors}
+              valueTestId="analytics-unique-visitors"
+              tone="active"
+              hint="Daily UTC-rotated HMAC upper bound"
+              icon={Users}
+            />
+            <StatCard
+              label="Daily Average"
+              value={data.daily_average_clicks}
+              hint={includeBots ? "All redirects / day" : "Standard redirects / day"}
+              icon={CalendarClock}
+            />
+            <StatCard
+              label={`Peak ${data.granularity === "hour" ? "Hour" : "Day"}`}
+              value={data.peak_bucket ? data.peak_bucket.clicks : 0}
+              hint={
+                data.peak_bucket
+                  ? formatExpirationDateTime(data.peak_bucket.bucket_utc)
+                  : "No redirects yet"
+              }
+              icon={Bot}
+            />
           </div>
 
-          {!shortCode && data.top_links && (
-            <div className="analytics-card trend-card">
-              <h2>Top Performing Owned Links</h2>
-              {data.top_links.length === 0 ? (
-                <p className="field-hint">No link clicks recorded yet.</p>
-              ) : (
-                <ul className="breakdown-list">
-                  {data.top_links.map((tl) => (
-                    <li key={tl.short_code} className="top-link-row">
-                      <div>
-                        <button
-                          type="button"
-                          className="link-inline-btn"
-                          onClick={() => onNavigate(`/analytics/${tl.short_code}`)}
-                        >
-                          /{tl.short_code}
-                        </button>
-                        {tl.title && <span className="field-hint"> · {tl.title}</span>}
-                      </div>
-                      <span>
-                        {tl.clicks} clicks ({tl.estimated_unique_visitors} est. unique)
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+          {data.total_clicks === 0 ? (
+            <EmptyState
+              icon={BarChart3}
+              title="No redirects recorded yet"
+              description="No eligible redirects have been recorded for this range. Pre-Phase-6 links accumulate analytics starting from Phase 6 onward."
+            />
+          ) : (
+            <div className="analytics-sections-stack">
+              <AnalyticsTrendChart
+                timeseries={data.timeseries}
+                granularity={data.granularity}
+                title={`Click Trend (${data.granularity === "hour" ? "Hourly" : "Daily"})`}
+              />
+
+              <div className="analytics-breakdown-grid">
+                <BreakdownCard title="Referrer Hosts" items={data.referrers} />
+                <BreakdownCard title="Device Categories" items={data.devices} />
+                <BreakdownCard title="Browsers" items={data.browsers} />
+                <BreakdownCard title="Operating Systems" items={data.operating_systems} />
+              </div>
+
+              {!shortCode && data.top_links && (
+                <Card>
+                  <div className="history-header-row">
+                    <h2 className="section-title">Top Performing Owned Links</h2>
+                    {data.deleted_links_included && (
+                      <Badge tone="neutral">Deleted links included in account totals</Badge>
+                    )}
+                  </div>
+                  {data.top_links.length === 0 ? (
+                    <p className="ui-hint">No link clicks in this period.</p>
+                  ) : (
+                    <ul className="breakdown-list">
+                      {data.top_links.map((item) => (
+                        <li key={item.short_code} className="breakdown-item">
+                          <div className="breakdown-label-row">
+                            <div>
+                              <button
+                                type="button"
+                                className="link-inline-btn"
+                                onClick={() => onNavigate(`/analytics/${item.short_code}`)}
+                              >
+                                /{item.short_code}
+                              </button>
+                              {item.title && <span className="ui-hint"> · {item.title}</span>}
+                            </div>
+                            <span className="breakdown-meta">
+                              {formatClicksCount(item.clicks)} ({item.estimated_unique_visitors}{" "}
+                              est. unique)
+                            </span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </Card>
               )}
             </div>
           )}

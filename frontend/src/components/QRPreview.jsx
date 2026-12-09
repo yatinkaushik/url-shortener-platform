@@ -2,8 +2,9 @@ import React, { useEffect, useState } from "react";
 import { Download, QrCode } from "lucide-react";
 import { generateQrAssets } from "../utils/qrGenerator";
 import { triggerTextDownload } from "../utils/exportHistory";
+import { Button } from "./ui";
 
-export default function QRPreview({ shortUrl, shortCode }) {
+export default function QRPreview({ shortUrl, shortCode, large = false }) {
   const [qrState, setQrState] = useState({ pngDataUrl: null, svgString: null, error: null });
 
   useEffect(() => {
@@ -37,10 +38,12 @@ export default function QRPreview({ shortUrl, shortCode }) {
     triggerTextDownload(qrState.svgString, "image/svg+xml;charset=utf-8", `${shortCode}-qr.svg`);
   };
 
+  const sizePx = large ? 220 : 160;
+
   return (
     <div className="qr-section">
       <div className="qr-header">
-        <QrCode size={15} className="inline-icon" />
+        <QrCode size={15} className="inline-icon" aria-hidden="true" />
         <span>QR Code</span>
       </div>
 
@@ -51,33 +54,33 @@ export default function QRPreview({ shortUrl, shortCode }) {
       )}
 
       {qrState.pngDataUrl && (
-        <div className="qr-content">
+        <div className={`qr-content ${large ? "qr-content-large" : ""}`}>
           <div className="qr-image-frame">
             <img
               src={qrState.pngDataUrl}
               alt={`QR code for ${shortCode}`}
               className="qr-image"
-              width={160}
-              height={160}
+              width={sizePx}
+              height={sizePx}
             />
           </div>
           <div className="qr-actions">
             <a
               href={qrState.pngDataUrl}
               download={`${shortCode}-qr.png`}
-              className="action-btn"
+              className="ui-btn ui-btn-sm action-btn"
             >
-              <Download size={15} />
+              <Download size={15} aria-hidden="true" />
               Download PNG
             </a>
             {qrState.svgString && (
-              <button type="button" className="action-btn" onClick={handleDownloadSvg}>
-                <Download size={15} />
+              <Button size="sm" className="action-btn" onClick={handleDownloadSvg}>
+                <Download size={15} aria-hidden="true" />
                 Download SVG
-              </button>
+              </Button>
             )}
             {isLocalhostUrl && (
-              <p className="field-hint">
+              <p className="ui-hint">
                 Note: localhost short URLs only open on devices that can reach this host address.
               </p>
             )}

@@ -111,6 +111,10 @@ export function formatExpirationDateTime(isoString) {
   });
 }
 
+export function formatClicksCount(n) {
+  return `${n} ${n === 1 ? "click" : "clicks"}`;
+}
+
 export function isLinkExpired(expiresAt, nowMs = Date.now()) {
   if (!expiresAt) return false;
   const ts = new Date(expiresAt).getTime();
