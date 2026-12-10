@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import hmac
 import ipaddress
@@ -160,28 +161,8 @@ def normalize_referrer_host(raw_referer: Optional[str], self_host: Optional[str]
     return ascii_host
 
 
-def classify_user_agent(
-    raw_user_agent: Optional[str],
-    *,
-    is_prefetch: bool = False,
-) -> ParsedClientMetrics:
-    """
-    Classify User-Agent and prefetch hints into coarse allowlisted browser, OS,
-    device, and suspected-bot categories without storing raw user-agent strings.
-    Note: User-Agent headers are client-supplied and can be spoofed.
-    """
-    if not raw_user_agent or not isinstance(raw_user_agent, str):
-        if is_prefetch:
-            return ParsedClientMetrics(browser="Bot / Automated", os="Bot / Automated", device="Bot", is_bot=True)
-        return ParsedClientMetrics(browser="Unknown", os="Unknown", device="Other", is_bot=False)
-
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_user_agent):
-        return ParsedClientMetrics(browser="Unknown", os="Unknown", device="Other", is_bot=False)
-
-    bounded_ua = raw_user_agent.strip()[:MAX_USER_AGENT_INPUT_LEN]
-    if not bounded_ua:
-        return ParsedClientMetrics(browser="Unknown", os="Unknown", device="Other", is_bot=False)
-
+@lru_cache(maxsize=2048)
+def _classify_ua_cached(bounded_ua: str, is_prefetch: bool) -> ParsedClientMetrics:
     lowered = bounded_ua.lower()
     is_bot_hint = is_prefetch or any(tok in lowered for tok in _BOT_UA_TOKENS)
 
@@ -216,3 +197,28 @@ def classify_user_agent(
         device = "Other"
 
     return ParsedClientMetrics(browser=browser, os=os_name, device=device, is_bot=False)
+
+
+def classify_user_agent(
+    raw_user_agent: Optional[str],
+    *,
+    is_prefetch: bool = False,
+) -> ParsedClientMetrics:
+    """
+    Classify User-Agent and prefetch hints into coarse allowlisted browser, OS,
+    device, and suspected-bot categories without storing raw user-agent strings.
+    Note: User-Agent headers are client-supplied and can be spoofed.
+    """
+    if not raw_user_agent or not isinstance(raw_user_agent, str):
+        if is_prefetch:
+            return ParsedClientMetrics(browser="Bot / Automated", os="Bot / Automated", device="Bot", is_bot=True)
+        return ParsedClientMetrics(browser="Unknown", os="Unknown", device="Other", is_bot=False)
+
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_user_agent):
+        return ParsedClientMetrics(browser="Unknown", os="Unknown", device="Other", is_bot=False)
+
+    bounded_ua = raw_user_agent.strip()[:MAX_USER_AGENT_INPUT_LEN]
+    if not bounded_ua:
+        return ParsedClientMetrics(browser="Unknown", os="Unknown", device="Other", is_bot=False)
+
+    return _classify_ua_cached(bounded_ua, is_prefetch)

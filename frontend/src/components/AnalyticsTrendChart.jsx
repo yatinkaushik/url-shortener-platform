@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { formatClicksCount, formatExpirationDateTime } from "../utils/validation";
 import { Card } from "./ui";
 
@@ -10,12 +10,6 @@ export default function AnalyticsTrendChart({
 }) {
   const [activeIndex, setActiveIndex] = useState(null);
 
-  if (!timeseries.length) {
-    return null;
-  }
-
-  const maxClicks = Math.max(1, ...timeseries.map((pt) => pt.clicks));
-  const midTick = Math.ceil(maxClicks / 2);
   const viewWidth = 640;
   const viewHeight = compact ? 150 : 210;
   const leftPad = 42;
@@ -24,18 +18,32 @@ export default function AnalyticsTrendChart({
   const bottomPad = 24;
   const plotW = viewWidth - leftPad - rightPad;
   const plotH = viewHeight - topPad - bottomPad;
-  const slotW = plotW / Math.max(1, timeseries.length);
-  const barW = Math.max(4, Math.min(34, slotW * 0.68));
 
-  const gridLines = [
-    { val: maxClicks, y: topPad },
-    { val: midTick, y: topPad + plotH * 0.5 },
-    { val: 0, y: topPad + plotH },
-  ];
+  const { maxClicks, gridLines, totalInSeries, slotW, barW } = useMemo(() => {
+    const maxVal = timeseries.length ? Math.max(1, ...timeseries.map((pt) => pt.clicks)) : 1;
+    const mid = Math.ceil(maxVal / 2);
+    const total = timeseries.reduce((acc, pt) => acc + pt.clicks, 0);
+    const slot = plotW / Math.max(1, timeseries.length);
+    const bar = Math.max(4, Math.min(34, slot * 0.68));
+    return {
+      maxClicks: maxVal,
+      totalInSeries: total,
+      slotW: slot,
+      barW: bar,
+      gridLines: [
+        { val: maxVal, y: topPad },
+        { val: mid, y: topPad + plotH * 0.5 },
+        { val: 0, y: topPad + plotH },
+      ],
+    };
+  }, [plotH, plotW, timeseries]);
+
+  if (!timeseries.length) {
+    return null;
+  }
 
   const activePoint =
     activeIndex !== null && timeseries[activeIndex] ? timeseries[activeIndex] : null;
-  const totalInSeries = timeseries.reduce((acc, pt) => acc + pt.clicks, 0);
 
   return (
     <Card className="chart-card">

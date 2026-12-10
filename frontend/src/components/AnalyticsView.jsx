@@ -113,10 +113,11 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
 
   useEffect(() => {
     if (!authenticated) return undefined;
+    const controller = new AbortController();
     let active = true;
     const req = shortCode
-      ? fetchLinkAnalytics(shortCode, { ...appliedRange, includeBots })
-      : fetchAnalyticsOverview({ ...appliedRange, includeBots });
+      ? fetchLinkAnalytics(shortCode, { ...appliedRange, includeBots, signal: controller.signal })
+      : fetchAnalyticsOverview({ ...appliedRange, includeBots, signal: controller.signal });
 
     req
       .then((res) => {
@@ -126,7 +127,7 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
         }
       })
       .catch(async (err) => {
-        if (!active) return;
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
         if (err instanceof ApiError && err.status === 401) {
           await handleSessionExpired();
           onNavigate("/login");
@@ -141,6 +142,7 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [appliedRange, authenticated, handleSessionExpired, includeBots, onNavigate, shortCode]);
 

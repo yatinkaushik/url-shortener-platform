@@ -37,12 +37,7 @@ def _normalize_ip(raw: str) -> Optional[str]:
     return str(ip)
 
 
-def extract_client_ip(request: Request) -> str:
-    """
-    Determine the authoritative client IP using explicit trusted-proxy validation.
-    Forwarding headers (X-Real-IP / X-Forwarded-For) are ONLY honored when the direct
-    peer IP belongs to settings.trusted_proxy_networks.
-    """
+def _resolve_and_cache_ip(request: Request) -> str:
     peer_raw = request.client.host if request.client and request.client.host else ""
     peer_ip = _normalize_ip(peer_raw)
 
@@ -51,12 +46,14 @@ def extract_client_ip(request: Request) -> str:
         peer_addr = ipaddress.ip_address(peer_ip)
         is_trusted_proxy = any(peer_addr in net for net in settings.trusted_proxy_networks)
 
+    resolved = peer_ip or "unknown"
     if is_trusted_proxy:
         x_real_ip = request.headers.get("X-Real-IP")
         if x_real_ip:
             normalized = _normalize_ip(x_real_ip)
             if normalized:
-                return normalized
+                resolved = normalized
+                return resolved
 
         x_forwarded_for = request.headers.get("X-Forwarded-For")
         if x_forwarded_for:
@@ -64,9 +61,29 @@ def extract_client_ip(request: Request) -> str:
             for entry in reversed(x_forwarded_for.split(",")):
                 normalized = _normalize_ip(entry)
                 if normalized:
-                    return normalized
+                    resolved = normalized
+                    return resolved
 
-    return peer_ip or "unknown"
+    return resolved
+
+
+def extract_client_ip(request: Request) -> str:
+    """
+    Determine the authoritative client IP using explicit trusted-proxy validation.
+    Forwarding headers (X-Real-IP / X-Forwarded-For) are ONLY honored when the direct
+    peer IP belongs to settings.trusted_proxy_networks. Result is cached per request.
+    """
+    state = getattr(request, "state", None)
+    cached = getattr(state, "client_ip", None) if state is not None else None
+    if cached is not None:
+        return cached
+    resolved = _resolve_and_cache_ip(request)
+    if state is not None:
+        try:
+            state.client_ip = resolved
+        except Exception:
+            pass
+    return resolved
 
 
 def enforce_rate_limit(

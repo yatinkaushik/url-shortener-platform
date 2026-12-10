@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import math
 import secrets
+import threading
 import time
 from typing import Optional, Tuple
 
@@ -29,6 +30,9 @@ from app.services import cache as cache_service
 logger = logging.getLogger("url_shortener")
 
 BASE62_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+# Fixed striped mutex array for single-flight coalescing on cold cache misses.
+_MISS_COALESCE_STRIPES = 256
+_miss_locks = tuple(threading.Lock() for _ in range(_MISS_COALESCE_STRIPES))
 
 
 def generate_short_code(length: int = settings.SHORT_CODE_LENGTH) -> str:
@@ -230,76 +234,100 @@ def _backfill_legacy_cache_url_id(short_code: str, entry: cache_service.CacheLoo
     return url_id
 
 
+def _consume_cached_entry(short_code: str, entry: cache_service.CacheLookupResult) -> Optional[ResolvedRedirect]:
+    if not entry.hit:
+        return None
+    if entry.is_negative:
+        logger.debug("NEGATIVE CACHE HIT: %s", short_code)
+        raise ShortLinkNotFoundError()
+    if entry.expires_at_ts is not None and time.time() >= entry.expires_at_ts:
+        logger.debug("Cached short code %s has reached expiration boundary.", short_code)
+        raise ShortLinkNotFoundError()
+    if entry.url:
+        url_id = entry.url_id
+        if url_id is None:
+            url_id = _backfill_legacy_cache_url_id(short_code, entry)
+        logger.debug("CACHE HIT: %s -> %s", short_code, sanitize_url_for_log(entry.url))
+        return ResolvedRedirect(url_id=url_id, original_url=entry.url, cache_hit=True)
+    return None
+
+
 def resolve_short_url_with_meta(short_code: str) -> ResolvedRedirect:
     """
     Resolve a short code or alias and return stable url_id + destination + cache flag.
-    - Immutable anonymous links use Redis positive + negative cache-aside.
+    - Immutable anonymous links use Redis positive + negative cache-aside with striped
+      single-flight miss coalescing.
     - Mutable account-owned links bypass positive cache and read PostgreSQL directly.
     """
     entry = cache_service.get_cache_entry(short_code)
-    if entry.hit:
-        if entry.is_negative:
-            logger.info("NEGATIVE CACHE HIT: %s", short_code)
-            raise ShortLinkNotFoundError()
-        if entry.expires_at_ts is not None and time.time() >= entry.expires_at_ts:
-            logger.info("Cached short code %s has reached expiration boundary.", short_code)
-            raise ShortLinkNotFoundError()
-        if entry.url:
-            url_id = entry.url_id
-            if url_id is None:
-                url_id = _backfill_legacy_cache_url_id(short_code, entry)
-            logger.info("CACHE HIT: %s -> %s", short_code, sanitize_url_for_log(entry.url))
-            return ResolvedRedirect(url_id=url_id, original_url=entry.url, cache_hit=True)
+    cached_res = _consume_cached_entry(short_code, entry)
+    if cached_res is not None:
+        return cached_res
 
-    logger.info("CACHE MISS: %s. Querying PostgreSQL...", short_code)
-    row = url_repository.get_url_by_short_code(short_code)
-    if not row:
-        cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
-        raise ShortLinkNotFoundError()
-
-    url_id: Optional[int] = None
-    if len(row) == 2:
-        original_url, expires_at = row
-        is_owned = False
-        is_disabled = False
-    elif len(row) == 4:
-        original_url, expires_at, is_owned, is_disabled = row
-    else:
-        url_id, original_url, expires_at, is_owned, is_disabled = row
-
-    if is_disabled:
-        logger.info("Short code %s is deactivated or deleted.", short_code)
-        cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
-        raise ShortLinkNotFoundError()
-
-    if expires_at is not None:
-        now_utc = datetime.now(timezone.utc)
-        if now_utc >= expires_at:
-            logger.info("Short code %s has expired.", short_code)
-            cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
-            raise ShortLinkNotFoundError()
-        remaining_floor = math.floor((expires_at - now_utc).total_seconds())
-        cache_ttl = min(remaining_floor, settings.DEFAULT_CACHE_TTL_SECONDS)
-    else:
-        cache_ttl = settings.DEFAULT_CACHE_TTL_SECONDS
-
-    if not is_owned and cache_ttl >= 1:
-        if url_id is not None:
-            cache_service.set_cached_url(
-                short_code,
-                original_url,
-                cache_ttl,
-                expires_at=expires_at,
-                url_id=url_id,
-            )
+    lock = _miss_locks[hash(short_code) % _MISS_COALESCE_STRIPES]
+    with lock:
+        if entry.redis_ok:
+            # Re-check cache after acquiring stripe lock in case a concurrent miss populated it.
+            recheck = cache_service.get_cache_entry(short_code)
+            cached_res = _consume_cached_entry(short_code, recheck)
+            if cached_res is not None:
+                return cached_res
+            redis_healthy = recheck.redis_ok
         else:
-            cache_service.set_cached_url(
-                short_code,
-                original_url,
-                cache_ttl,
-                expires_at=expires_at,
-            )
-    return ResolvedRedirect(url_id=url_id, original_url=original_url, cache_hit=False)
+            redis_healthy = False
+
+        logger.info("CACHE MISS: %s. Querying PostgreSQL...", short_code)
+        row = url_repository.get_url_by_short_code(short_code)
+        if not row:
+            if redis_healthy:
+                cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
+            raise ShortLinkNotFoundError()
+
+        url_id: Optional[int] = None
+        if len(row) == 2:
+            original_url, expires_at = row
+            is_owned = False
+            is_disabled = False
+        elif len(row) == 4:
+            original_url, expires_at, is_owned, is_disabled = row
+        else:
+            url_id, original_url, expires_at, is_owned, is_disabled = row
+
+        if is_disabled:
+            logger.debug("Short code %s is deactivated or deleted.", short_code)
+            if redis_healthy:
+                cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
+            raise ShortLinkNotFoundError()
+
+        if expires_at is not None:
+            now_utc = datetime.now(timezone.utc)
+            if now_utc >= expires_at:
+                logger.debug("Short code %s has expired.", short_code)
+                if redis_healthy:
+                    cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
+                raise ShortLinkNotFoundError()
+            remaining_floor = math.floor((expires_at - now_utc).total_seconds())
+            cache_ttl = min(remaining_floor, settings.DEFAULT_CACHE_TTL_SECONDS)
+        else:
+            cache_ttl = settings.DEFAULT_CACHE_TTL_SECONDS
+
+        if redis_healthy and not is_owned and cache_ttl >= 1:
+            if url_id is not None:
+                cache_service.set_cached_url(
+                    short_code,
+                    original_url,
+                    cache_ttl,
+                    expires_at=expires_at,
+                    url_id=url_id,
+                )
+            else:
+                cache_service.set_cached_url(
+                    short_code,
+                    original_url,
+                    cache_ttl,
+                    expires_at=expires_at,
+                )
+        return ResolvedRedirect(url_id=url_id, original_url=original_url, cache_hit=False)
 
 
 def resolve_short_url(short_code: str) -> Tuple[str, bool]:

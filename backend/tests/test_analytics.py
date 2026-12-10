@@ -791,7 +791,7 @@ def test_worker_run_forever_graceful_shutdown(monkeypatch):
     def fake_ensure():
         calls["group"] += 1
 
-    def fake_process(*, block_ms=1000):
+    def fake_process(*, block_ms=1000, **_kwargs):
         calls["process"] += 1
         w.stop_requested = True
         return 0
@@ -808,3 +808,200 @@ def test_worker_run_forever_graceful_shutdown(monkeypatch):
 
     w.run_forever()
     assert calls == {"group": 1, "process": 1, "prune": 1, "closed": True}
+
+
+@pytest.mark.integration
+def test_single_pass_analytics_report_equivalence_and_pool_isolation(_pool):
+    from app.db.analytics_repository import insert_click_events_batch, query_analytics_report
+    from app.db.connection import analytics_db_pool, get_analytics_db_connection, get_db_connection
+
+    admin_dsn = os.environ.get("MIGRATION_TEST_DATABASE_URL") or settings.database_conninfo
+    tag = uuid.uuid4().hex[:6]
+    with psycopg.connect(admin_dsn) as conn:
+        user_id = conn.execute(
+            "INSERT INTO users (email, password_hash) VALUES (%s, %s) RETURNING id;",
+            (f"equiv_{tag}@example.com", "argon2-placeholder"),
+        ).fetchone()[0]
+        live_id = conn.execute(
+            "INSERT INTO urls (short_code, original_url, owner_id, title) VALUES (%s, 'https://example.com/1', %s, 'Live Link') RETURNING id;",
+            (f"eq1-{tag}", user_id),
+        ).fetchone()[0]
+        del_id = conn.execute(
+            "INSERT INTO urls (short_code, original_url, owner_id, title, deleted_at, deactivated_at) VALUES (%s, 'https://example.com/2', %s, 'Deleted Link', NOW(), NOW()) RETURNING id;",
+            (f"eq2-{tag}", user_id),
+        ).fetchone()[0]
+
+        now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        events = [
+            {
+                "event_id": uuid.uuid4(),
+                "url_id": live_id,
+                "occurred_at": now_utc - timedelta(hours=3),
+                "visitor_hash": "a" * 64,
+                "referrer_host": "github.com",
+                "browser": "Chrome",
+                "os": "Linux",
+                "device": "Desktop",
+                "is_bot": False,
+            },
+            {
+                "event_id": uuid.uuid4(),
+                "url_id": live_id,
+                "occurred_at": now_utc - timedelta(hours=2),
+                "visitor_hash": "a" * 64,
+                "referrer_host": "github.com",
+                "browser": "Chrome",
+                "os": "Linux",
+                "device": "Desktop",
+                "is_bot": False,
+            },
+            {
+                "event_id": uuid.uuid4(),
+                "url_id": del_id,
+                "occurred_at": now_utc - timedelta(hours=1),
+                "visitor_hash": "b" * 64,
+                "referrer_host": "Direct / Unknown",
+                "browser": "Bot / Automated",
+                "os": "Bot / Automated",
+                "device": "Bot",
+                "is_bot": True,
+            },
+        ]
+        insert_click_events_batch(conn, events)
+        conn.commit()
+
+    start_utc = now_utc - timedelta(days=1)
+    end_utc = now_utc + timedelta(hours=1)
+
+    rep_all = query_analytics_report(
+        owner_id=user_id,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        granularity="hour",
+        include_bots=True,
+    )
+    assert rep_all["total_clicks"] == 3
+    assert rep_all["human_clicks"] == 2
+    assert rep_all["bot_clicks"] == 1
+    assert rep_all["estimated_unique_visitors"] == 2
+    assert len(rep_all["top_links"]) == 1 and rep_all["top_links"][0]["short_code"] == f"eq1-{tag}"
+
+    rep_humans = query_analytics_report(
+        owner_id=user_id,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        granularity="hour",
+        include_bots=False,
+    )
+    assert rep_humans["total_clicks"] == 3
+    assert rep_humans["human_clicks"] == 2
+    assert rep_humans["bot_clicks"] == 1
+    assert rep_humans["estimated_unique_visitors"] == 1
+    assert [r["name"] for r in rep_humans["referrers"]] == ["github.com"]
+
+    # Bounded analytics pool saturation leaves primary redirect/auth pool responsive
+    held = []
+    try:
+        for _ in range(analytics_db_pool.max_size):
+            ctx = get_analytics_db_connection()
+            held.append((ctx, ctx.__enter__()))
+        with get_db_connection() as primary_conn:
+            assert primary_conn.execute("SELECT 1;").fetchone()[0] == 1
+    finally:
+        for ctx, _conn in held:
+            ctx.__exit__(None, None, None)
+
+
+def test_hotpath_caching_jitter_and_singleflight_coalescing(monkeypatch):
+    from app.services import cache as cache_service, shortener as shortener_service
+    from app.db import url_repository
+
+    # 1. UA cache returns identical classifications across repeated lookups
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"
+    assert classify_user_agent(ua) == classify_user_agent(ua)
+
+    # 2. Downward TTL jitter never exceeds requested TTL / expires_at upper bound
+    recorded_ttls = []
+
+    class RecordingRedis:
+        def set(self, _key, _val, ex=None):
+            recorded_ttls.append(ex)
+            return True
+
+    monkeypatch.setattr(cache_service, "redis_client", RecordingRedis())
+    assert cache_service.set_cached_url("abc1234", "https://example.com/j", 7200) is True
+    assert 7140 <= recorded_ttls[-1] <= 7200
+
+    # 3. Single-flight coalescing avoids redundant DB queries when concurrent misses race
+    db_calls = {"count": 0}
+    state = {"cached": False}
+
+    def fake_get_entry(_code):
+        if state["cached"]:
+            return cache_service.CacheLookupResult(hit=True, url="https://example.com/sf", url_id=99)
+        return cache_service.CacheLookupResult(hit=False)
+
+    def fake_db_lookup(_code):
+        db_calls["count"] += 1
+        state["cached"] = True
+        return (99, "https://example.com/sf", None, False, False)
+
+    orig_get_entry = cache_service.get_cache_entry
+    monkeypatch.setattr(cache_service, "get_cache_entry", fake_get_entry)
+    monkeypatch.setattr(cache_service, "set_cached_url", lambda *_a, **_kw: True)
+    monkeypatch.setattr(url_repository, "get_url_by_short_code", fake_db_lookup)
+
+    res1 = shortener_service.resolve_short_url_with_meta("sf12345")
+    res2 = shortener_service.resolve_short_url_with_meta("sf12345")
+    assert res1.original_url == "https://example.com/sf"
+    assert res2.cache_hit is True
+    assert db_calls["count"] == 1
+
+    # 4. Cache circuit breaker skips repeated socket timeouts and resets when client swaps
+    class FailingCacheRedis:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, _key):
+            self.calls += 1
+            raise ConnectionError("redis down")
+
+        def set(self, *_a, **_kw):
+            raise ConnectionError("redis down")
+
+    monkeypatch.setattr(cache_service, "get_cache_entry", orig_get_entry)
+    failing = FailingCacheRedis()
+    monkeypatch.setattr(cache_service, "redis_client", failing)
+    first_miss = cache_service.get_cache_entry("cb12345")
+    second_miss = cache_service.get_cache_entry("cb12345")
+    assert first_miss.hit is False and first_miss.redis_ok is False
+    assert second_miss.hit is False and second_miss.redis_ok is False
+    assert failing.calls == 1
+    assert cache_service.set_negative_cache("cb12345", 30) is False
+
+    # 5. Worker run_forever burst drain drains backlogged batch rounds without blocking
+    import app.workers.analytics_worker as worker_mod
+
+    bw = AnalyticsWorker(
+        db_conninfo="postgresql://u:p@localhost:5432/db",
+        analytics_redis_url="redis://localhost:6379/0",
+        consumer_name="burst-test",
+    )
+    bw.batch_size = 2
+    batch_seq = [2, 2, 1]
+    seen_calls = []
+
+    def fake_burst_process(*, block_ms=1000, reclaim_pending=True):
+        seen_calls.append((block_ms, reclaim_pending))
+        if batch_seq:
+            return batch_seq.pop(0)
+        bw.stop_requested = True
+        return 0
+
+    monkeypatch.setattr(bw, "ensure_group", lambda: None)
+    monkeypatch.setattr(bw, "process_once", fake_burst_process)
+    monkeypatch.setattr(bw, "maybe_prune_retention", lambda *, force=False: 0)
+    monkeypatch.setattr(bw, "close", lambda: None)
+    monkeypatch.setattr(worker_mod, "_touch_heartbeat", lambda: None)
+    bw.run_forever()
+    assert seen_calls[:3] == [(1000, True), (0, False), (0, False)]

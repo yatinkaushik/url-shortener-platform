@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -143,8 +143,30 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
     }
   }, [authenticated, handleSessionExpired, onNavigate, page, searchQuery, sortOption, statusFilter]);
 
+  const tableColumns = useMemo(
+    () => [
+      { key: "link", label: "Short Link" },
+      { key: "dest", label: "Destination" },
+      { key: "status", label: "Status" },
+      { key: "dates", label: "Dates" },
+      { key: "actions", label: "Actions" },
+    ],
+    []
+  );
+
+  // Debounce incremental typing so rapid keystrokes avoid spamming /api/v1/links
+  useEffect(() => {
+    if (searchInput === searchQuery) return undefined;
+    const timer = window.setTimeout(() => {
+      setPage(1);
+      setSearchQuery(searchInput);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, searchQuery]);
+
   useEffect(() => {
     if (!authenticated) return undefined;
+    const controller = new AbortController();
     let active = true;
     const [sortBy, sortOrder] = sortOption.split(":");
     fetchOwnedLinks({
@@ -154,6 +176,7 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
       status: statusFilter,
       sortBy,
       sortOrder,
+      signal: controller.signal,
     })
       .then((data) => {
         if (active) {
@@ -162,7 +185,7 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
         }
       })
       .catch(async (err) => {
-        if (!active) return;
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
         if (err instanceof ApiError && err.status === 401) {
           await handleSessionExpired();
           onNavigate("/login");
@@ -175,27 +198,29 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [authenticated, handleSessionExpired, onNavigate, page, searchQuery, sortOption, statusFilter]);
 
   useEffect(() => {
     if (!authenticated || mode !== "overview") return undefined;
+    const controller = new AbortController();
     let active = true;
-    fetchAnalyticsOverview({ granularity: "day", includeBots: true })
+    fetchAnalyticsOverview({ granularity: "day", includeBots: true, signal: controller.signal })
       .then((res) => {
         if (active) {
           setOverviewAnalytics(res);
           setAnalyticsDegraded(false);
         }
       })
-      .catch(() => {
-        if (active) {
-          setOverviewAnalytics(null);
-          setAnalyticsDegraded(true);
-        }
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
+        setOverviewAnalytics(null);
+        setAnalyticsDegraded(true);
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [authenticated, mode]);
 
@@ -646,13 +671,7 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
         <DataTable
           ariaLabel="Owned short links"
           caption="Account-owned short links"
-          columns={[
-            { key: "link", label: "Short Link" },
-            { key: "dest", label: "Destination" },
-            { key: "status", label: "Status" },
-            { key: "dates", label: "Dates" },
-            { key: "actions", label: "Actions" },
-          ]}
+          columns={tableColumns}
         >
           {linksData.items.map((item) => {
             const busy = actionBusyCode === item.short_code;

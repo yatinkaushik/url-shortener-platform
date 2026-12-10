@@ -1,3 +1,4 @@
+from functools import lru_cache
 import ipaddress
 from typing import List, Literal, Optional, Union
 from urllib.parse import quote, urlparse
@@ -6,6 +7,33 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+
+
+@lru_cache(maxsize=8)
+def _parse_cidrs_cached(raw_csv: str) -> tuple[IPNetwork, ...]:
+    return tuple(
+        ipaddress.ip_network(item.strip(), strict=False)
+        for item in raw_csv.split(",")
+        if item.strip()
+    )
+
+
+@lru_cache(maxsize=8)
+def _extract_host_cached(url_str: str) -> Optional[str]:
+    return urlparse(url_str.strip()).hostname
+
+
+@lru_cache(maxsize=8)
+def _parse_allowed_origins_cached(short_base_url: str, cors_csv: str) -> frozenset[str]:
+    origins = {short_base_url}
+    for raw in cors_csv.split(","):
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        parsed = urlparse(cleaned)
+        if parsed.scheme and parsed.netloc:
+            origins.add(f"{parsed.scheme}://{parsed.netloc}")
+    return frozenset(origins)
 
 
 class Settings(BaseSettings):
@@ -28,10 +56,14 @@ class Settings(BaseSettings):
     POSTGRES_USER: Optional[str] = None
     POSTGRES_PASSWORD: Optional[str] = Field(default=None, repr=False)
 
-    DB_POOL_MIN_SIZE: int = Field(default=4, ge=1, le=100)
-    DB_POOL_MAX_SIZE: int = Field(default=20, ge=1, le=200)
+    DB_POOL_MIN_SIZE: int = Field(default=2, ge=1, le=100)
+    DB_POOL_MAX_SIZE: int = Field(default=12, ge=1, le=200)
     DB_POOL_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0.0, le=120.0)
     DB_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, ge=1, le=60)
+    ANALYTICS_DB_POOL_MIN_SIZE: int = Field(default=1, ge=1, le=50)
+    ANALYTICS_DB_POOL_MAX_SIZE: int = Field(default=4, ge=1, le=50)
+    ANALYTICS_DB_POOL_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0.0, le=60.0)
+    ANALYTICS_QUERY_WORK_MEM_MB: int = Field(default=32, ge=4, le=128)
 
     REDIS_URL: str = Field(..., repr=False)
     RATE_LIMIT_REDIS_URL: Optional[str] = Field(default=None, repr=False)
@@ -103,7 +135,7 @@ class Settings(BaseSettings):
     ANALYTICS_CONSUMER_GROUP: str = "analytics_workers"
     ANALYTICS_STREAM_MAXLEN: int = Field(default=50_000, ge=100, le=5_000_000)
     ANALYTICS_DLQ_MAXLEN: int = Field(default=1000, ge=10, le=100_000)
-    ANALYTICS_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    ANALYTICS_BATCH_SIZE: int = Field(default=500, ge=1, le=2000)
     ANALYTICS_CLAIM_IDLE_MS: int = Field(default=15_000, ge=500, le=3_600_000)
     ANALYTICS_MAX_RETRIES: int = Field(default=5, ge=1, le=50)
     ANALYTICS_RETENTION_DAYS: int = Field(default=90, ge=1, le=3650)
@@ -166,6 +198,8 @@ class Settings(BaseSettings):
     def validate_cross_fields(self) -> "Settings":
         if self.DB_POOL_MIN_SIZE > self.DB_POOL_MAX_SIZE:
             raise ValueError("DB_POOL_MIN_SIZE cannot exceed DB_POOL_MAX_SIZE.")
+        if self.ANALYTICS_DB_POOL_MIN_SIZE > self.ANALYTICS_DB_POOL_MAX_SIZE:
+            raise ValueError("ANALYTICS_DB_POOL_MIN_SIZE cannot exceed ANALYTICS_DB_POOL_MAX_SIZE.")
         has_dsn = bool(self.DATABASE_URL and self.DATABASE_URL.strip())
         has_parts = bool(
             self.POSTGRES_USER and self.POSTGRES_PASSWORD is not None and self.POSTGRES_DB
@@ -219,25 +253,20 @@ class Settings(BaseSettings):
         return self.is_production or self.SHORT_BASE_URL.startswith("https://")
 
     @property
-    def allowed_origins_set(self) -> set[str]:
-        origins = {self.SHORT_BASE_URL}
-        for raw in self.cors_origins_list:
-            parsed = urlparse(raw)
-            if parsed.scheme and parsed.netloc:
-                origins.add(f"{parsed.scheme}://{parsed.netloc}")
-        return origins
+    def short_base_host(self) -> Optional[str]:
+        return _extract_host_cached(self.SHORT_BASE_URL)
+
+    @property
+    def allowed_origins_set(self) -> frozenset[str]:
+        return _parse_allowed_origins_cached(self.SHORT_BASE_URL, self.CORS_ORIGINS)
 
     @property
     def cors_origins_list(self) -> List[str]:
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
     @property
-    def trusted_proxy_networks(self) -> List[IPNetwork]:
-        return [
-            ipaddress.ip_network(item.strip(), strict=False)
-            for item in self.TRUSTED_PROXY_CIDRS.split(",")
-            if item.strip()
-        ]
+    def trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:
+        return _parse_cidrs_cached(self.TRUSTED_PROXY_CIDRS)
 
     @property
     def is_production(self) -> bool:

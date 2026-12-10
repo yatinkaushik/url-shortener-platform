@@ -1,8 +1,8 @@
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 import threading
 from typing import Optional
-from urllib.parse import urlparse
 import uuid
 
 from fastapi import Request
@@ -49,35 +49,53 @@ def _is_prefetch_request(request: Request) -> bool:
     return False
 
 
-def enqueue_click_event(request: Request, url_id: Optional[int]) -> bool:
-    """
-    Create and push a bounded, privacy-preserving click event to the analytics
-    Redis Stream AFTER a valid 302 redirect decision. Never raises or blocks redirects.
-    """
+@dataclass(frozen=True)
+class ClickEventSnapshot:
+    url_id: int
+    occurred_at: datetime
+    client_ip: str
+    raw_referer: Optional[str]
+    raw_user_agent: Optional[str]
+    is_prefetch: bool
+
+
+def capture_click_snapshot(request: Request, url_id: Optional[int]) -> Optional[ClickEventSnapshot]:
+    """Capture minimal header/IP metadata synchronously before returning the HTTP 302."""
     if not settings.ANALYTICS_ENABLED or url_id is None:
+        return None
+    return ClickEventSnapshot(
+        url_id=url_id,
+        occurred_at=datetime.now(timezone.utc),
+        client_ip=extract_client_ip(request),
+        raw_referer=request.headers.get("Referer"),
+        raw_user_agent=request.headers.get("User-Agent"),
+        is_prefetch=_is_prefetch_request(request),
+    )
+
+
+def submit_click_snapshot(snapshot: ClickEventSnapshot) -> bool:
+    """Parse coarse telemetry, hash visitor IP with daily HMAC, and enqueue to Redis Stream."""
+    if not settings.ANALYTICS_ENABLED:
         return False
 
     try:
-        occurred_at = datetime.now(timezone.utc)
-        client_ip = extract_client_ip(request)
         visitor_hash = compute_visitor_hash(
-            client_ip,
+            snapshot.client_ip,
             settings.ANALYTICS_HMAC_SECRET,
-            occurred_at,
+            snapshot.occurred_at,
         )
-        self_host = urlparse(settings.SHORT_BASE_URL).hostname
         referrer_host = normalize_referrer_host(
-            request.headers.get("Referer"),
-            self_host=self_host,
+            snapshot.raw_referer,
+            self_host=settings.short_base_host,
         )
         parsed = classify_user_agent(
-            request.headers.get("User-Agent"),
-            is_prefetch=_is_prefetch_request(request),
+            snapshot.raw_user_agent,
+            is_prefetch=snapshot.is_prefetch,
         )
         event_fields = {
             "event_id": str(uuid.uuid4()),
-            "url_id": str(url_id),
-            "occurred_at": occurred_at.isoformat(),
+            "url_id": str(snapshot.url_id),
+            "occurred_at": snapshot.occurred_at.isoformat(),
             "visitor_hash": visitor_hash,
             "referrer_host": referrer_host,
             "browser": parsed.browser,
@@ -97,7 +115,18 @@ def enqueue_click_event(request: Request, url_id: Optional[int]) -> bool:
         _record_enqueue(False)
         logger.warning(
             "Analytics click ingestion dropped event for url_id=%s: %s",
-            url_id,
+            snapshot.url_id,
             type(exc).__name__,
         )
         return False
+
+
+def enqueue_click_event(request: Request, url_id: Optional[int]) -> bool:
+    """
+    Create and push a bounded, privacy-preserving click event to the analytics
+    Redis Stream AFTER a valid 302 redirect decision. Never raises or blocks redirects.
+    """
+    snapshot = capture_click_snapshot(request, url_id)
+    if snapshot is None:
+        return False
+    return submit_click_snapshot(snapshot)

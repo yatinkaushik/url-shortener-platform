@@ -48,10 +48,10 @@ def ephemeral_database(prefix: str):
 def test_migration_fresh_database_and_idempotency():
     with ephemeral_database("mig_fresh") as dsn:
         applied_first = run_migrations(conninfo=dsn)
-        assert applied_first == ["0001", "0002", "0003", "0004", "0005"]
+        assert applied_first == ["0001", "0002", "0003", "0004", "0005", "0006"]
 
         status = get_migration_status(conninfo=dsn)
-        assert status["applied"] == ["0001", "0002", "0003", "0004", "0005"]
+        assert status["applied"] == ["0001", "0002", "0003", "0004", "0005", "0006"]
         assert status["pending"] == []
         assert status["is_up_to_date"] is True
 
@@ -95,7 +95,7 @@ def test_migration_adopts_existing_schema_preserving_data():
             )
 
         applied = run_migrations(conninfo=dsn)
-        assert applied == ["0001", "0002", "0003", "0004", "0005"]
+        assert applied == ["0001", "0002", "0003", "0004", "0005", "0006"]
 
         with psycopg.connect(dsn) as conn:
             rows = conn.execute(
@@ -138,14 +138,14 @@ def test_migration_rollback_and_checksum_drift(tmp_path: Path):
     for f in DEFAULT_MIGRATIONS_DIR.glob("*.sql"):
         (tmp_path / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
 
-    # Add a failing 0006 migration that creates a table before failing
-    (tmp_path / "0006_broken.sql").write_text(
+    # Add a failing 0007 migration that creates a table before failing
+    (tmp_path / "0007_broken.sql").write_text(
         "CREATE TABLE partial_should_rollback (id INT);\nINVALID SQL STATEMENT;\n",
         encoding="utf-8",
     )
 
     with ephemeral_database("mig_fail") as dsn:
-        # Apply 0001..0005 first using real dir
+        # Apply real migrations first using real dir
         run_migrations(conninfo=dsn, migrations_dir=DEFAULT_MIGRATIONS_DIR)
 
         with pytest.raises(MigrationError):
@@ -157,10 +157,10 @@ def test_migration_rollback_and_checksum_drift(tmp_path: Path):
                 r[0]
                 for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version;").fetchall()
             ]
-            assert versions == ["0001", "0002", "0003", "0004", "0005"]
+            assert versions == ["0001", "0002", "0003", "0004", "0005", "0006"]
 
         # Checksum drift detection
-        (tmp_path / "0006_broken.sql").unlink()
+        (tmp_path / "0007_broken.sql").unlink()
         (tmp_path / "0002_optimize_indexes_and_constraints.sql").write_text(
             "-- tampered\n", encoding="utf-8"
         )
@@ -212,9 +212,9 @@ def test_migration_0003_upgrades_from_0002_preserving_data_and_least_privilege(t
                 )
                 ensure_runtime_role_privileges(conn, role_name, "test_pw_123!", db_name)
 
-            # Now apply 0003, 0004 & 0005 on top of 0001..0002 and re-sync runtime + worker privileges
+            # Now apply 0003..0006 on top of 0001..0002 and re-sync runtime + worker privileges
             worker_role = f"wk_p6_{uuid.uuid4().hex[:8]}"
-            assert run_migrations(conninfo=dsn, migrations_dir=DEFAULT_MIGRATIONS_DIR) == ["0003", "0004", "0005"]
+            assert run_migrations(conninfo=dsn, migrations_dir=DEFAULT_MIGRATIONS_DIR) == ["0003", "0004", "0005", "0006"]
             with psycopg.connect(dsn, autocommit=True) as conn:
                 ensure_runtime_role_privileges(conn, role_name, "test_pw_123!", db_name)
                 ensure_worker_role_privileges(conn, worker_role, "wk_pw_123!", db_name)

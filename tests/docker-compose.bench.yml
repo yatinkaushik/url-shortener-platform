@@ -1,0 +1,35 @@
+# Isolated benchmark overlay for tests/docker-compose.test.yml (usage:
+#   docker compose -p url-shortener-bench -f tests/docker-compose.test.yml -f tests/docker-compose.bench.yml up -d --build
+# ). Never targets primary ports, volumes, or databases.
+services:
+  backend:
+    command: ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-2} --timeout-keep-alive 30"]
+    environment:
+      UVICORN_WORKERS: "${UVICORN_WORKERS:-2}"
+      DB_POOL_MIN_SIZE: "2"
+      DB_POOL_MAX_SIZE: "12"
+      ANALYTICS_DB_POOL_MIN_SIZE: "1"
+      ANALYTICS_DB_POOL_MAX_SIZE: "4"
+      ANALYTICS_QUERY_WORK_MEM_MB: "32"
+      RATE_LIMIT_SHORTEN_LIMIT: "10000"
+      RATE_LIMIT_SHORTEN_WINDOW_SECONDS: "60"
+      RATE_LIMIT_REDIRECT_LIMIT: "100000"
+      RATE_LIMIT_REDIRECT_WINDOW_SECONDS: "60"
+      RATE_LIMIT_AUTH_REGISTER_LIMIT: "1000"
+      RATE_LIMIT_AUTH_REGISTER_WINDOW_SECONDS: "60"
+      RATE_LIMIT_AUTH_LOGIN_LIMIT: "1000"
+      RATE_LIMIT_AUTH_LOGIN_WINDOW_SECONDS: "60"
+      RATE_LIMIT_AUTH_ACCOUNT_LIMIT: "1000"
+      RATE_LIMIT_AUTH_ACCOUNT_WINDOW_SECONDS: "60"
+      RATE_LIMIT_AUTH_PASSWORD_LIMIT: "1000"
+      RATE_LIMIT_AUTH_PASSWORD_WINDOW_SECONDS: "60"
+      RATE_LIMIT_AUTH_SESSIONS_LIMIT: "1000"
+      RATE_LIMIT_AUTH_SESSIONS_WINDOW_SECONDS: "60"
+      RATE_LIMIT_LINKS_MANAGE_LIMIT: "10000"
+      RATE_LIMIT_LINKS_MANAGE_WINDOW_SECONDS: "60"
+      RATE_LIMIT_ANALYTICS_LIMIT: "10000"
+      RATE_LIMIT_ANALYTICS_WINDOW_SECONDS: "60"
+
+  nginx:
+    volumes:
+      - "../tests/nginx.bench.conf:/etc/nginx/nginx.conf:ro"

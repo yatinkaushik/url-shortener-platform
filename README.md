@@ -6,9 +6,9 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 
 ## Architecture Overview
 
-- **Nginx Gateway (`nginx`)**: Non-root (`101:101`, read-only FS) edge proxy bound to `127.0.0.1:${GATEWAY_PORT:-8081}`. Overwrites `X-Real-IP` and `X-Forwarded-For` with `$remote_addr`, enforces gateway `limit_req` (`15r/m` shorten, `30r/m` auth mutations, `180r/m` redirect, `429`), `16k` body limit, timeouts, `^~` prefix / reserved-namespace routing (`login`, `register`, `dashboard`, `account`, `settings`, `analytics`) before the custom-alias regex, and security headers (CSP with `style-src 'self'`, `img-src 'self' data: blob:`, `nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
+- **Nginx Gateway (`nginx`)**: Non-root (`101:101`, `worker_processes 2`, read-only FS) edge proxy bound to `127.0.0.1:${GATEWAY_PORT:-8081}`. Uses dynamic DNS-resolved `upstream` pools with HTTP/1.1 `keepalive` (`resolve valid=5s`), gateway `gzip` compression, immutable caching on `/assets/` (`max-age=31536000, immutable`), overwrites `X-Real-IP` and `X-Forwarded-For` with `$remote_addr`, enforces gateway `limit_req` (`15r/m` shorten, `30r/m` auth mutations, `180r/m` redirect, `429`), `16k` body limit, timeouts, `^~` prefix / reserved-namespace routing (`login`, `register`, `dashboard`, `account`, `settings`, `analytics`) before the custom-alias regex, and security headers (CSP with `style-src 'self'`, `img-src 'self' data: blob:`, `nosniff`, `DENY`, `Referrer-Policy`, `Permissions-Policy`).
 - **Migrator (`migrator`)**: One-shot non-root (`10001:10001`, read-only FS) container running `python -m app.db.migrate up` using `MIGRATION_DATABASE_URL` (`urladmin`) and provisioning both least-privilege roles (`shortener_app` for the API and `shortener_worker` for analytics ingestion/pruning).
-- **Backend (`backend`)**: Non-root (`10001:10001`, read-only FS) FastAPI + Uvicorn service running strictly with `shortener_app` runtime DB credentials (zero migration/admin credentials in its environment).
+- **Backend (`backend`)**: Non-root (`10001:10001`, read-only FS) FastAPI + multi-worker Uvicorn (`UVICORN_WORKERS=2`, `--timeout-keep-alive 30`) service running strictly with `shortener_app` runtime DB credentials (zero migration/admin credentials in its environment), isolated primary vs bounded analytics PostgreSQL connection pools (`DB_POOL_MAX_SIZE=12`, `ANALYTICS_DB_POOL_MAX_SIZE=4`), cached proxy CIDR & User-Agent parsing, striped single-flight cache-miss coalescing, a `2s` fail-open cache circuit breaker, and non-blocking Starlette `BackgroundTasks` stream ingestion on redirects.
   - `app/api/`: Route handlers (`health.py`, `redirect.py`, `v1/urls.py`, `v1/auth.py`, `v1/links.py`, `v1/analytics.py`).
   - `app/core/`: Validated `Settings` (`config.py`), Argon2id & session/CSRF crypto (`security.py`), auth/CSRF dependencies (`dependencies.py`), destination URL safety validator (`url_validator.py`), custom alias & reserved-namespace validator (`alias_validator.py`), privacy-conscious analytics pseudonymization & referrer/UA parser (`analytics_parser.py`), trusted-proxy atomic Redis Lua rate limiter (`rate_limiter.py`), domain exceptions (`exceptions.py`), and sanitized logging (`logging.py`).
   - `app/db/`: Connection pool & triple Redis clients (`connection.py`), versioned SQL migration runner (`migrate.py`), PostgreSQL URL, auth/session, and analytics repositories (`url_repository.py`, `auth_repository.py`, `analytics_repository.py`).
@@ -35,7 +35,8 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, an
 │   │   ├── 0002_optimize_indexes_and_constraints.sql
 │   │   ├── 0003_support_custom_aliases.sql
 │   │   ├── 0004_auth_sessions_and_link_ownership.sql
-│   │   └── 0005_click_analytics_events.sql
+│   │   ├── 0005_click_analytics_events.sql
+│   │   └── 0006_performance_indexes.sql
 │   ├── app/
 │   │   ├── main.py
 │   │   ├── api/
@@ -78,7 +79,7 @@ Key settings (all documented in `.env.example`):
   - `APP_DB_USER` / `APP_DB_PASSWORD` / `DATABASE_URL`: Least-privilege non-superuser role (`shortener_app`) with `SELECT, INSERT` and column-scoped `UPDATE` on `urls`, `SELECT, INSERT` and column-scoped `UPDATE` on `users`, session lifecycle grants on `user_sessions`, `SELECT` on `click_events` & `schema_migrations`, and sequence usage grants (`DELETE` prohibited on `urls`, `users`, and `click_events`).
   - `WORKER_DB_USER` / `WORKER_DB_PASSWORD` / `WORKER_DATABASE_URL`: Dedicated least-privilege role (`shortener_worker`) with `SELECT, INSERT, DELETE` on `click_events` and sequence usage on `click_events_id_seq` only (zero access to `users`, `user_sessions`, `urls`, or `schema_migrations`).
 - **Triple Redis & Trusted Proxy Rate Limiting:** `REDIS_URL` (`redis`, URL cache), `RATE_LIMIT_REDIS_URL` (`redis-ratelimit`, non-evicting counters), `ANALYTICS_REDIS_URL` (`redis-analytics`, Redis Stream click buffering), `TRUSTED_PROXY_CIDRS`, shorten/redirect/auth/link/analytics limits (`fail_closed=True` on shortening, auth, link management, and analytics endpoints; fail-open on analytics ingest during redirects).
-- **Privacy-Conscious Click Analytics:** `ANALYTICS_ENABLED` (`true`), `ANALYTICS_HMAC_SECRET` (must differ from `CSRF_SECRET_KEY` and be >=32 chars in `production`), `ANALYTICS_INGEST_TIMEOUT_SECONDS` (`0.35`), `ANALYTICS_STREAM_MAXLEN` (`50000`), `ANALYTICS_RETENTION_DAYS` (`90`), `ANALYTICS_QUERY_TIMEOUT_MS` (`3000`), `MAX_ANALYTICS_RANGE_DAYS` (`90`), `RATE_LIMIT_ANALYTICS_LIMIT` (`60` / `60s`). Unique visitor estimates use daily UTC-rotated HMAC-SHA256 digests (`v1:{YYYY-MM-DD}:{ip}`); raw IPs, full UAs, query-bearing referrers, and auth cookies are never persisted.
+- **Privacy-Conscious Click Analytics:** `ANALYTICS_ENABLED` (`true`), `ANALYTICS_HMAC_SECRET` (must differ from `CSRF_SECRET_KEY` and be >=32 chars in `production`), `ANALYTICS_INGEST_TIMEOUT_SECONDS` (`0.35`), `ANALYTICS_STREAM_MAXLEN` (`50000`), `ANALYTICS_BATCH_SIZE` (`500`), `ANALYTICS_RETENTION_DAYS` (`90`), `ANALYTICS_QUERY_TIMEOUT_MS` (`3000`), `ANALYTICS_QUERY_WORK_MEM_MB` (`32`), `ANALYTICS_DB_POOL_MAX_SIZE` (`4`), `MAX_ANALYTICS_RANGE_DAYS` (`90`), `RATE_LIMIT_ANALYTICS_LIMIT` (`60` / `60s`). Unique visitor estimates use daily UTC-rotated HMAC-SHA256 digests (`v1:{YYYY-MM-DD}:{ip}`); raw IPs, full UAs, query-bearing referrers, and auth cookies are never persisted. Single-CTE PostgreSQL aggregations keep redirect pools isolated cleanly.
 - **Authentication, Sessions & CSRF (`local_dev` mode):** `CSRF_SECRET_KEY` (must be >=32 chars in `production`), `SESSION_IDLE_TTL_SECONDS`, `SESSION_ABSOLUTE_TTL_SECONDS`, `COOKIE_SECURE` (required `true` in production; HTTP exception on localhost development only). Notice local-dev mode validates email syntax only and does not verify email ownership or provide self-service password recovery until an external email delivery service is configured.
 - **Destination Safety & Cache:** `MAX_DESTINATION_URL_LENGTH` (`2048`), `ALLOW_LOCAL_DESTINATION_URLS` (`false` default), `CACHE_NEGATIVE_TTL_SECONDS` (`30`), `DEFAULT_CACHE_TTL_SECONDS` (`604800`).
 - **Docs & CORS:** `CORS_ORIGINS` (no wildcard `*`), `CORS_ALLOW_CREDENTIALS` (`false`), `ENABLE_API_DOCS` (disabled automatically when `APP_ENV=production` unless overridden).
@@ -135,9 +136,17 @@ Integration tests refuse to run against the primary `urlshortener` database (`ba
    docker exec url-shortener-test-backend-1 pip-audit -r requirements-dev.txt
    python tests/verify_browser.py
    python tests/verify_isolated_api.py
-   python tests/benchmark_phase6.py
    ```
-4. **Frontend Vitest suite, lint, build, and audit:**
+4. **Isolated Phase 8 benchmarks, load tests, resilience, and Lighthouse (`tests/docker-compose.bench.yml`, never against `:8081`):**
+   ```bash
+   docker compose -p url-shortener-bench -f tests/docker-compose.test.yml -f tests/docker-compose.bench.yml up -d --build --wait
+   python tests/generate_synthetic_data.py --project url-shortener-bench --urls 10000 --events 100000 --reset
+   python tests/benchmark_phase8.py --project url-shortener-bench --tag run --out-dir "$env:TEMP/phase8_bench"
+   python tests/verify_phase8_resilience.py --out "$env:TEMP/phase8_bench/resilience.json"
+   python tests/run_lighthouse_phase8.py --url "http://127.0.0.1:18080/" --runs 3 --out-dir "$env:TEMP/phase8_bench/lh"
+   docker compose -p url-shortener-bench -f tests/docker-compose.test.yml -f tests/docker-compose.bench.yml down -v
+   ```
+5. **Frontend Vitest suite, lint, build, and audit:**
    ```bash
    cd frontend && npm ci && npm test && npm run lint && npm run build && npm audit
    ```

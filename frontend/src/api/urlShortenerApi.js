@@ -9,7 +9,7 @@ export class ApiError extends Error {
   }
 }
 
-async function apiRequest(path, { method = "GET", body, csrfToken } = {}) {
+async function apiRequest(path, { method = "GET", body, csrfToken, signal } = {}) {
   const headers = {};
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -25,8 +25,12 @@ async function apiRequest(path, { method = "GET", body, csrfToken } = {}) {
       credentials: "same-origin",
       headers: Object.keys(headers).length ? headers : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
   } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
     if (err instanceof TypeError) {
       throw new ApiError(
         "Unable to reach the server. Please verify the service is running and try again.",
@@ -161,6 +165,7 @@ export async function fetchOwnedLinks({
   status = "all",
   sortBy = "created_at",
   sortOrder = "desc",
+  signal,
 } = {}) {
   const params = new URLSearchParams({
     page: String(page),
@@ -172,7 +177,7 @@ export async function fetchOwnedLinks({
   if (search.trim()) {
     params.set("search", search.trim());
   }
-  return apiRequest(`/api/v1/links?${params.toString()}`, { method: "GET" });
+  return apiRequest(`/api/v1/links?${params.toString()}`, { method: "GET", signal });
 }
 
 export async function updateOwnedLink(shortCode, patch, { csrfToken }) {
@@ -200,15 +205,17 @@ function buildAnalyticsParams({ startDate, endDate, granularity, includeBots } =
 }
 
 export async function fetchAnalyticsOverview(options = {}) {
-  const params = buildAnalyticsParams(options);
-  return apiRequest(`/api/v1/analytics/overview?${params.toString()}`, { method: "GET" });
+  const { signal, ...rest } = options;
+  const params = buildAnalyticsParams(rest);
+  return apiRequest(`/api/v1/analytics/overview?${params.toString()}`, { method: "GET", signal });
 }
 
 export async function fetchLinkAnalytics(shortCode, options = {}) {
-  const params = buildAnalyticsParams(options);
+  const { signal, ...rest } = options;
+  const params = buildAnalyticsParams(rest);
   return apiRequest(
     `/api/v1/analytics/links/${encodeURIComponent(shortCode)}?${params.toString()}`,
-    { method: "GET" }
+    { method: "GET", signal }
   );
 }
 

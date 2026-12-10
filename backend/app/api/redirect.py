@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import RedirectResponse
 
 from app.core.alias_validator import is_valid_lookup_code
@@ -24,13 +24,15 @@ router = APIRouter(tags=["redirect"])
         )
     ],
 )
-def redirect_to_url(short_code: str, request: Request):
+def redirect_to_url(short_code: str, request: Request, background_tasks: BackgroundTasks):
     """Resolve a 7-char Base62 code or valid 3-32 char custom alias and redirect (302 Found)."""
     if not is_valid_lookup_code(short_code):
         raise ShortLinkNotFoundError()
 
     resolved = shortener_service.resolve_short_url_with_meta(short_code)
-    analytics_ingest.enqueue_click_event(request, resolved.url_id)
+    snapshot = analytics_ingest.capture_click_snapshot(request, resolved.url_id)
+    if snapshot is not None:
+        background_tasks.add_task(analytics_ingest.submit_click_snapshot, snapshot)
     return RedirectResponse(
         url=resolved.original_url,
         status_code=302,

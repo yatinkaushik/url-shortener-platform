@@ -95,6 +95,7 @@ class AnalyticsWorker:
         self.max_retries = settings.ANALYTICS_MAX_RETRIES
         self._retry_counts: dict[str, int] = {}
         self._last_prune_ts = 0.0
+        self._last_reclaim_ts = 0.0
         self.stop_requested = False
 
         self.redis_conn = redis.Redis.from_url(
@@ -199,25 +200,26 @@ class AnalyticsWorker:
                     self._send_to_dlq(msg_id, fields, f"max_retries:{type(exc).__name__}")
             return 0
 
-    def process_once(self, *, block_ms: int = 1000) -> int:
-        """Recover stale pending messages then consume one batch of new messages."""
+    def process_once(self, *, block_ms: int = 1000, reclaim_pending: bool = True) -> int:
+        """Recover stale pending messages (when due) then consume one batch of new messages."""
         total_processed = 0
 
         # 1. Recover pending events idle beyond threshold (e.g. after worker restart/crash)
-        try:
-            reclaimed = self.redis_conn.xautoclaim(
-                name=self.stream_name,
-                groupname=self.group_name,
-                consumername=self.consumer_name,
-                min_idle_time=self.claim_idle_ms,
-                start_id="0-0",
-                count=self.batch_size,
-            )
-            reclaimed_entries = reclaimed[1] if isinstance(reclaimed, (list, tuple)) and len(reclaimed) >= 2 else []
-            if reclaimed_entries:
-                total_processed += self._process_messages(reclaimed_entries)
-        except Exception as exc:
-            logger.warning("Pending claim sweep failed: %s", type(exc).__name__)
+        if reclaim_pending:
+            try:
+                reclaimed = self.redis_conn.xautoclaim(
+                    name=self.stream_name,
+                    groupname=self.group_name,
+                    consumername=self.consumer_name,
+                    min_idle_time=self.claim_idle_ms,
+                    start_id="0-0",
+                    count=self.batch_size,
+                )
+                reclaimed_entries = reclaimed[1] if isinstance(reclaimed, (list, tuple)) and len(reclaimed) >= 2 else []
+                if reclaimed_entries:
+                    total_processed += self._process_messages(reclaimed_entries)
+            except Exception as exc:
+                logger.warning("Pending claim sweep failed: %s", type(exc).__name__)
 
         # 2. Read new stream entries
         try:
@@ -282,8 +284,20 @@ class AnalyticsWorker:
                 _touch_heartbeat()
                 time.sleep(2.0)
 
+        reclaim_interval_s = max(2.0, self.claim_idle_ms / 2000.0)
         while not self.stop_requested:
-            self.process_once(block_ms=1000)
+            now_mono = time.monotonic()
+            should_reclaim = (now_mono - self._last_reclaim_ts) >= reclaim_interval_s
+            if should_reclaim:
+                self._last_reclaim_ts = now_mono
+            processed = self.process_once(block_ms=1000, reclaim_pending=should_reclaim)
+
+            # Drain backlogged batches immediately without sleeping or reclaiming every cycle.
+            burst_rounds = 0
+            while processed >= self.batch_size and burst_rounds < 10 and not self.stop_requested:
+                processed = self.process_once(block_ms=0, reclaim_pending=False)
+                burst_rounds += 1
+
             self.maybe_prune_retention()
             _touch_heartbeat()
 
