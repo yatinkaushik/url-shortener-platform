@@ -347,6 +347,49 @@ def ensure_worker_role_privileges(
     logger.info("Ensured least-privilege grants for worker role '%s'.", role_name)
 
 
+def ensure_monitor_role_privileges(
+    conn: psycopg.Connection,
+    role_name: str,
+    role_password: str,
+    database_name: str,
+) -> None:
+    """
+    Create or reconcile a dedicated PostgreSQL monitoring role with pg_monitor
+    privileges ONLY and zero access to application tables (urls, users, user_sessions, click_events).
+    """
+    if not _ROLE_NAME_RE.fullmatch(role_name):
+        raise MigrationError(f"Invalid MONITOR_DB_USER identifier: '{role_name}'.")
+    if not role_password:
+        raise MigrationError("MONITOR_DB_PASSWORD must not be empty when MONITOR_DB_USER is set.")
+
+    role_ident = sql.Identifier(role_name)
+    db_ident = sql.Identifier(database_name)
+
+    with conn.transaction():
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "INHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
+                    ).format(role_ident, sql.Literal(role_password))
+                )
+            else:
+                cursor.execute(
+                    sql.SQL(
+                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "INHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
+                    ).format(role_ident, sql.Literal(role_password))
+                )
+
+            cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_ident, role_ident))
+            cursor.execute(sql.SQL("GRANT pg_monitor TO {};").format(role_ident))
+            cursor.execute(sql.SQL("REVOKE ALL ON SCHEMA public FROM {};").format(role_ident))
+            cursor.execute(sql.SQL("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {};").format(role_ident))
+    logger.info("Ensured pg_monitor read-only role '%s' with zero application table grants.", role_name)
+
+
 def run_migrations(
     conninfo: Optional[str] = None,
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
@@ -426,6 +469,12 @@ def run_migrations(
             if worker_db_user and worker_db_password:
                 db_name = os.environ.get("POSTGRES_DB") or urlparse(dsn).path.lstrip("/")
                 ensure_worker_role_privileges(conn, worker_db_user, worker_db_password, db_name)
+
+            monitor_db_user = os.environ.get("MONITOR_DB_USER", "").strip()
+            monitor_db_password = os.environ.get("MONITOR_DB_PASSWORD", "")
+            if monitor_db_user and monitor_db_password:
+                db_name = os.environ.get("POSTGRES_DB") or urlparse(dsn).path.lstrip("/")
+                ensure_monitor_role_privileges(conn, monitor_db_user, monitor_db_password, db_name)
         except MigrationError:
             raise
         except psycopg.Error as exc:

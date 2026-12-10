@@ -228,8 +228,8 @@ describe("Authentication and Personal Link Dashboard", () => {
     expect(await screen.findByRole("heading", { name: /My Links Dashboard/i })).toBeInTheDocument();
   });
 
-  it("lists, searches, filters, paginates, edits, deactivates, and deletes owned links while keeping localStorage history separate", async () => {
-    const user = userEvent.setup();
+  it("lists, searches, filters, and paginates owned links while keeping localStorage history separate", async () => {
+    const user = userEvent.setup({ delay: null });
     const sampleLinks = Array.from({ length: 12 }, (_, i) => ({
       short_code: i === 0 ? "alpha-1" : `code-${i}`,
       short_url: `http://localhost:8081/${i === 0 ? "alpha-1" : `code-${i}`}`,
@@ -241,8 +241,7 @@ describe("Authentication and Personal Link Dashboard", () => {
       deactivated_at: null,
       status: i === 1 ? "deactivated" : "active",
     }));
-    const calls = [];
-    createApiMock({ initialAuth: true, links: sampleLinks, onRequest: (c) => calls.push(c) });
+    createApiMock({ initialAuth: true, links: sampleLinks });
 
     // Local guest history stays untouched by account links
     window.localStorage.setItem(
@@ -267,6 +266,39 @@ describe("Authentication and Personal Link Dashboard", () => {
     expect(await screen.findByText(/Page 2 of 2/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^Previous$/i }));
 
+    // Search + status filter
+    await user.selectOptions(screen.getByLabelText(/Filter by status/i), "deactivated");
+    expect(await screen.findByText("Link 1")).toBeInTheDocument();
+
+    // Local guest history stays isolated on `/`
+    await user.click(screen.getByRole("link", { name: /^Shorten$/i }));
+    expect(await screen.findByText(/Recent Links \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText("http://localhost:8081/guest01")).toBeInTheDocument();
+  });
+
+  it("edits, deactivates, and deletes owned links with CSRF headers", async () => {
+    const user = userEvent.setup({ delay: null });
+    const sampleLinks = [
+      {
+        short_code: "alpha-1",
+        short_url: "http://localhost:8081/alpha-1",
+        original_url: "https://example.com/alpha",
+        title: "Alpha Docs",
+        created_at: "2026-12-07T10:00:00Z",
+        updated_at: "2026-12-07T10:00:00Z",
+        expires_at: null,
+        deactivated_at: null,
+        status: "active",
+      },
+    ];
+    const calls = [];
+    createApiMock({ initialAuth: true, links: sampleLinks, onRequest: (c) => calls.push(c) });
+
+    window.history.pushState({}, "", "/dashboard");
+    render(<App />);
+
+    expect(await screen.findByText("Alpha Docs")).toBeInTheDocument();
+
     // Edit first link via Edit Dialog
     const alphaRow = screen.getByText("Alpha Docs").closest("tr, li");
     await user.click(within(alphaRow).getByRole("button", { name: /^Edit$/i }));
@@ -290,17 +322,9 @@ describe("Authentication and Personal Link Dashboard", () => {
       expect(screen.queryByText("Alpha Docs")).not.toBeInTheDocument();
     });
 
-    // Search + status filter
-    await user.selectOptions(screen.getByLabelText(/Filter by status/i), "deactivated");
-    expect(await screen.findByText("Link 1")).toBeInTheDocument();
-
-    // Verify CSRF header sent on PATCH & DELETE and local guest history stays isolated on `/`
+    // Verify CSRF header sent on PATCH & DELETE
     expect(calls.some((c) => c.method === "PATCH" && c.headers["X-CSRF-Token"] === "s.1.sess_csrf")).toBe(true);
     expect(calls.some((c) => c.method === "DELETE" && c.headers["X-CSRF-Token"] === "s.1.sess_csrf")).toBe(true);
-
-    await user.click(screen.getByRole("link", { name: /^Shorten$/i }));
-    expect(await screen.findByText(/Recent Links \(1\)/i)).toBeInTheDocument();
-    expect(screen.getByText("http://localhost:8081/guest01")).toBeInTheDocument();
   });
 
   it("handles expired sessions, account session revocation, and logout", async () => {

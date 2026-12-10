@@ -7,6 +7,7 @@ from fastapi import HTTPException, Request, status
 from app.core.config import settings
 from app.core.exceptions import RateLimitUnavailableError
 from app.core.logging import hash_ip_for_log, sanitize_log_value
+from app.core.metrics import RATE_LIMIT_DECISIONS_TOTAL, SECURITY_REJECTIONS_TOTAL, bound_scope_label
 from app.db.connection import rate_limit_redis_client
 
 logger = logging.getLogger("url_shortener")
@@ -95,6 +96,7 @@ def enforce_rate_limit(
 ) -> None:
     """Enforce an atomic Redis rate limit for a given scope and canonical identifier."""
     safe_scope = sanitize_log_value(scope, max_len=32)
+    metric_scope = bound_scope_label(safe_scope)
     rate_key = f"ratelimit:{safe_scope}:{identifier}"
 
     try:
@@ -103,6 +105,8 @@ def enforce_rate_limit(
         ttl = int(result[1])
 
         if current_count > limit:
+            RATE_LIMIT_DECISIONS_TOTAL.labels(scope=metric_scope, outcome="rejected").inc()
+            SECURITY_REJECTIONS_TOTAL.labels(category="rate_limited").inc()
             logger.warning(
                 "Rate limit exceeded: scope=%s client=%s count=%d",
                 safe_scope,
@@ -114,6 +118,7 @@ def enforce_rate_limit(
                 detail="Rate limit exceeded. Please try again later.",
                 headers={"Retry-After": str(max(ttl, 1))},
             )
+        RATE_LIMIT_DECISIONS_TOTAL.labels(scope=metric_scope, outcome="allowed").inc()
     except HTTPException:
         raise
     except Exception as exc:
@@ -124,7 +129,9 @@ def enforce_rate_limit(
             fail_closed,
         )
         if fail_closed:
+            RATE_LIMIT_DECISIONS_TOTAL.labels(scope=metric_scope, outcome="fail_closed").inc()
             raise RateLimitUnavailableError()
+        RATE_LIMIT_DECISIONS_TOTAL.labels(scope=metric_scope, outcome="fail_open").inc()
 
 
 def rate_limit(

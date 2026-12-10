@@ -258,8 +258,8 @@ describe("URL Shortener Frontend", () => {
     expect(decoded?.data).toBe(targetUrl);
   });
 
-  it("persists, deduplicates, caps at 100 entries, recovers malformed storage, shows expired status, and supports removal/clearing/disabling", async () => {
-    const user = userEvent.setup();
+  it("recovers malformed storage and enforces 100-entry deduplication cap with expired badge", async () => {
+    const user = userEvent.setup({ delay: null });
     // 1. Malformed localStorage recovery
     window.localStorage.setItem(HISTORY_STORAGE_KEY, "{bad-json");
     const { unmount } = render(<App />);
@@ -285,6 +285,25 @@ describe("URL Shortener Frontend", () => {
     // Remove one entry
     await user.click(screen.getByRole("button", { name: /Remove code_104 from local history/i }));
     expect(screen.getByText(/Recent Links \(99\)/i)).toBeInTheDocument();
+  });
+
+  it("supports clearing all history with confirmation and disabling future history persistence", async () => {
+    const user = userEvent.setup({ delay: null });
+    window.localStorage.setItem(
+      HISTORY_STORAGE_KEY,
+      JSON.stringify([
+        {
+          short_code: "keep_1",
+          short_url: "http://localhost:8081/keep_1",
+          original_url: "https://example.com/1",
+          created_at: "2026-12-07T11:00:00Z",
+          expires_at: null,
+        },
+      ])
+    );
+
+    render(<App />);
+    expect(screen.getByText(/Recent Links \(1\)/i)).toBeInTheDocument();
 
     // Clear all requires confirmation
     await user.click(screen.getByRole("button", { name: /Clear all/i }));

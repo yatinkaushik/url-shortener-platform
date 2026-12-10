@@ -1,8 +1,15 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:17-alpine
     container_name: url-shortener-postgres
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-urlshortener}
       POSTGRES_USER: ${POSTGRES_USER:-urladmin}
@@ -117,9 +124,12 @@ services:
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}
       WORKER_DB_USER: ${WORKER_DB_USER:-shortener_worker}
       WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?WORKER_DB_PASSWORD must be set in .env}
+      MONITOR_DB_USER: ${MONITOR_DB_USER:-shortener_monitor}
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:-}
     depends_on:
       postgres:
         condition: service_healthy
+    logging: *default-logging
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -167,7 +177,14 @@ services:
       ANALYTICS_DB_POOL_MIN_SIZE: ${ANALYTICS_DB_POOL_MIN_SIZE:-1}
       ANALYTICS_DB_POOL_MAX_SIZE: ${ANALYTICS_DB_POOL_MAX_SIZE:-4}
       ANALYTICS_QUERY_WORK_MEM_MB: ${ANALYTICS_QUERY_WORK_MEM_MB:-32}
+      ANALYTICS_MAX_CONCURRENT_QUERIES: ${ANALYTICS_MAX_CONCURRENT_QUERIES:-2}
+      ANALYTICS_ADMISSION_TIMEOUT_SECONDS: ${ANALYTICS_ADMISSION_TIMEOUT_SECONDS:-2.0}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prom_multiproc
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       RUN_MIGRATIONS_ON_STARTUP: "false"
+    logging: *default-logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -212,6 +229,11 @@ services:
       ANALYTICS_RETENTION_DAYS: ${ANALYTICS_RETENTION_DAYS:-90}
       APP_ENV: ${APP_ENV:-development}
       REDIS_SOCKET_TIMEOUT_SECONDS: ${REDIS_SOCKET_TIMEOUT_SECONDS:-2.0}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      ANALYTICS_WORKER_METRICS_PORT: ${ANALYTICS_WORKER_METRICS_PORT:-9101}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    logging: *default-logging
     depends_on:
       postgres:
         condition: service_healthy
@@ -294,10 +316,136 @@ services:
     networks:
       - shortener_network
 
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: url-shortener-postgres-exporter
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      DATA_SOURCE_URI: "postgres:5432/${POSTGRES_DB:-urlshortener}?sslmode=disable"
+      DATA_SOURCE_USER: "${MONITOR_DB_USER:-shortener_monitor}"
+      DATA_SOURCE_PASS: "${MONITOR_DB_PASSWORD:?MONITOR_DB_PASSWORD must be set in .env}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 48m
+    networks:
+      - shortener_network
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.69.0-alpine
+    container_name: url-shortener-redis-exporter
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["--redis.addr="]
+    depends_on:
+      redis:
+        condition: service_healthy
+      redis-ratelimit:
+        condition: service_healthy
+      redis-analytics:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 32m
+    networks:
+      - shortener_network
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: url-shortener-prometheus
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--storage.tsdb.retention.size=512MB"
+      - "--web.enable-lifecycle"
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      backend:
+        condition: service_healthy
+      analytics-worker:
+        condition: service_healthy
+      postgres-exporter:
+        condition: service_started
+      redis-exporter:
+        condition: service_started
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - shortener_network
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: url-shortener-grafana
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SERVER_ROOT_URL: "http://127.0.0.1:${GRAFANA_PORT:-3000}"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      - ./infrastructure/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 224m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - shortener_network
+
 volumes:
   postgres_data:
   redis_data:
   redis_analytics_data:
+  prometheus_data:
+  grafana_data:
 
 networks:
   shortener_network:

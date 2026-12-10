@@ -1,0 +1,114 @@
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="backend"}'
+        values: '1 1 0 0'
+      - series: 'pg_up'
+        values: '1 1 0 0'
+      - series: 'redis_up{redis_role="cache"}'
+        values: '1 1 0 0'
+      - series: 'url_shortener_analytics_worker_up'
+        values: '1 1 0 0'
+      - series: 'url_shortener_http_requests_total{route="/{short_code}",status_class="5xx",status_code="500",method="GET"}'
+        values: '0+0x1 0+20x6'
+      - series: 'url_shortener_http_requests_total{route="/{short_code}",status_class="3xx",status_code="302",method="GET"}'
+        values: '0+100x7'
+      - series: 'url_shortener_http_requests_total{route="/{short_code}",status_class="4xx",status_code="404",method="GET"}'
+        values: '0+100x7'
+      - series: 'url_shortener_cache_circuit_breaker_open'
+        values: '0 1 1'
+      - series: 'url_shortener_analytics_stream_consumer_lag'
+        values: '10 2500 2600 2700 2800'
+      - series: 'url_shortener_rate_limit_decisions_total{scope="shorten",outcome="fail_closed"}'
+        values: '0 3'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BackendDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: backend
+              job: backend
+            exp_annotations:
+              summary: "FastAPI backend target is unreachable"
+              description: "Prometheus failed to scrape backend:8000/metrics for 1 minute."
+              runbook: "docs/runbooks/01-backend-down.md"
+      - eval_time: 3m
+        alertname: PostgresDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: postgres
+            exp_annotations:
+              summary: "PostgreSQL database is unreachable"
+              description: "postgres-exporter reports pg_up == 0 for 1 minute."
+              runbook: "docs/runbooks/05-postgres-down.md"
+      - eval_time: 3m
+        alertname: RedisInstanceDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: redis
+              redis_role: cache
+            exp_annotations:
+              summary: "Redis instance cache is unreachable"
+              description: "redis_exporter cannot connect to cache Redis."
+              runbook: "docs/runbooks/08-redis-instance-down.md"
+      - eval_time: 3m
+        alertname: AnalyticsWorkerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: analytics-worker
+            exp_annotations:
+              summary: "Analytics stream consumer worker is down"
+              description: "Prometheus cannot scrape analytics-worker:9101 or worker reports down."
+              runbook: "docs/runbooks/11-analytics-worker-down.md"
+      - eval_time: 2m
+        alertname: RedirectHigh5xxRate
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: RedirectHigh5xxRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: backend
+            exp_annotations:
+              summary: "Redirect 5xx error ratio exceeds 1%"
+              description: "Public short-link redirects are returning >1% server errors over 5 minutes."
+              runbook: "docs/runbooks/02-redirect-5xx-and-latency.md"
+      - eval_time: 2m
+        alertname: CacheCircuitBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: redis-cache
+            exp_annotations:
+              summary: "URL cache Redis circuit breaker is OPEN"
+              description: "Backend workers tripped the URL cache circuit breaker and are falling back to PostgreSQL."
+              runbook: "docs/runbooks/07-cache-redis-outage.md"
+      - eval_time: 4m
+        alertname: AnalyticsStreamBacklogGrowing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: analytics-worker
+            exp_annotations:
+              summary: "Analytics stream consumer lag or pending age is elevated"
+              description: "Unprocessed analytics clicks are backing up or lingering unacknowledged in the PEL."
+              runbook: "docs/runbooks/12-analytics-backlog-lag.md"
+      - eval_time: 1m
+        alertname: RedisRateLimitFailClosed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: redis-ratelimit
+            exp_annotations:
+              summary: "Fail-closed rate limiting active due to Redis rate-limit error"
+              description: "Shortening and auth mutations are failing closed (HTTP 503) because redis-ratelimit is unavailable."
+              runbook: "docs/runbooks/10-rate-limit-redis-outage.md"

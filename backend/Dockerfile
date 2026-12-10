@@ -30,4 +30,4 @@ USER 10001:10001
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-2} --timeout-keep-alive 30"]
+CMD ["sh", "-c", "rm -rf /tmp/prom_multiproc && mkdir -p /tmp/prom_multiproc && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-2} --timeout-keep-alive 30"]

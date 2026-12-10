@@ -13,6 +13,7 @@ from app.core.dependencies import (
     set_no_store_headers,
 )
 from app.core.logging import hash_ip_for_log
+from app.core.metrics import AUTH_EVENTS_TOTAL
 from app.core.rate_limiter import enforce_rate_limit, extract_client_ip, rate_limit
 from app.core.security import (
     generate_pre_csrf_nonce,
@@ -229,6 +230,7 @@ def logout(
     """Invalidate the current server session and clear the session cookie."""
     set_no_store_headers(response)
     auth_repository.revoke_session_by_token_hash(auth.token_hash)
+    AUTH_EVENTS_TOTAL.labels(action="logout", outcome="success").inc()
     _clear_session_cookie(response)
     fresh_pre_csrf = _ensure_pre_csrf_cookie(request, response)
     return AuthStatusResponse(
@@ -339,6 +341,7 @@ def revoke_session(
     revoked = auth_repository.revoke_session_by_id(session_id, auth.user_id)
     if not revoked:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    AUTH_EVENTS_TOTAL.labels(action="session_revoke", outcome="success").inc()
     if session_id == auth.session_id:
         _clear_session_cookie(response)
     return MessageResponse(message="Session revoked.")

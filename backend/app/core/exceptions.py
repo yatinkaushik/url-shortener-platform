@@ -70,15 +70,33 @@ class MigrationError(RuntimeError):
     """Raised when database migration validation or execution fails."""
 
 
+def _route_label(request: Request) -> str:
+    from app.core.metrics import normalize_http_route
+
+    route_obj = request.scope.get("route")
+    return normalize_http_route(getattr(route_obj, "path", None), request.url.path)
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Register global exception handlers that prevent internal detail leaks."""
+    from app.core.metrics import HTTP_EXCEPTIONS_TOTAL, SECURITY_REJECTIONS_TOTAL
 
     @app.exception_handler(AppError)
-    async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
+    async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
+        HTTP_EXCEPTIONS_TOTAL.labels(route=_route_label(request), error_type=type(exc).__name__).inc()
+        if isinstance(exc, CSRFError):
+            SECURITY_REJECTIONS_TOTAL.labels(category="csrf").inc()
+        elif isinstance(exc, AliasConflictError):
+            SECURITY_REJECTIONS_TOTAL.labels(category="alias_conflict").inc()
+        elif isinstance(exc, InvalidCredentialsError):
+            SECURITY_REJECTIONS_TOTAL.labels(category="invalid_credentials").inc()
+        elif isinstance(exc, AuthenticationError):
+            SECURITY_REJECTIONS_TOTAL.labels(category="unauthenticated").inc()
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
     @app.exception_handler(PoolTimeout)
-    async def handle_pool_timeout(_request: Request, exc: PoolTimeout) -> JSONResponse:
+    async def handle_pool_timeout(request: Request, exc: PoolTimeout) -> JSONResponse:
+        HTTP_EXCEPTIONS_TOTAL.labels(route=_route_label(request), error_type=type(exc).__name__).inc()
         logger.error("Database connection pool timeout: %s", type(exc).__name__)
         return JSONResponse(
             status_code=503,
@@ -86,7 +104,8 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(psycopg.Error)
-    async def handle_psycopg_error(_request: Request, exc: psycopg.Error) -> JSONResponse:
+    async def handle_psycopg_error(request: Request, exc: psycopg.Error) -> JSONResponse:
+        HTTP_EXCEPTIONS_TOTAL.labels(route=_route_label(request), error_type=type(exc).__name__).inc()
         logger.error("PostgreSQL operation failed: %s", type(exc).__name__)
         return JSONResponse(
             status_code=503,
@@ -94,7 +113,8 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(Exception)
-    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        HTTP_EXCEPTIONS_TOTAL.labels(route=_route_label(request), error_type=type(exc).__name__).inc()
         logger.error("Unhandled internal error: %s", type(exc).__name__)
         return JSONResponse(
             status_code=500,

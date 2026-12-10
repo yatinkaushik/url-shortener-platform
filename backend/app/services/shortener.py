@@ -17,6 +17,11 @@ from app.core.exceptions import (
     ShortLinkNotFoundError,
 )
 from app.core.logging import sanitize_url_for_log
+from app.core.metrics import (
+    REDIRECTS_TOTAL,
+    SECURITY_REJECTIONS_TOTAL,
+    SHORTEN_REQUESTS_TOTAL,
+)
 from app.db import url_repository
 from app.schemas.url import (
     LinkCountsResponse,
@@ -123,6 +128,8 @@ def create_short_url(
         expires_at = now_utc + timedelta(minutes=expires_in_minutes)
         cache_ttl = min(expires_in_minutes * 60, settings.DEFAULT_CACHE_TTL_SECONDS)
 
+    mode_label = "authenticated" if owner_id is not None else "anonymous"
+
     if custom_alias is not None:
         try:
             url_id, created_at = _insert_link_record(
@@ -133,6 +140,9 @@ def create_short_url(
                 title=title,
             )
         except UniqueViolation as exc:
+            SHORTEN_REQUESTS_TOTAL.labels(
+                mode=mode_label, alias_type="custom", outcome="alias_conflict"
+            ).inc()
             logger.info("Custom alias conflict: alias=%s", custom_alias)
             raise AliasConflictError() from exc
 
@@ -144,6 +154,7 @@ def create_short_url(
             owner_id=owner_id,
             url_id=url_id,
         )
+        SHORTEN_REQUESTS_TOTAL.labels(mode=mode_label, alias_type="custom", outcome="created").inc()
         logger.info(
             "Created custom alias %s (owned=%s) -> %s",
             custom_alias,
@@ -178,6 +189,9 @@ def create_short_url(
                 owner_id=owner_id,
                 url_id=url_id,
             )
+            SHORTEN_REQUESTS_TOTAL.labels(
+                mode=mode_label, alias_type="random", outcome="created"
+            ).inc()
             logger.info(
                 "Created short URL %s (owned=%s) -> %s",
                 short_code,
@@ -197,6 +211,9 @@ def create_short_url(
             logger.warning("Short code collision on %s. Retrying...", short_code)
             continue
 
+    SHORTEN_REQUESTS_TOTAL.labels(
+        mode=mode_label, alias_type="random", outcome="generation_failed"
+    ).inc()
     raise ShortCodeGenerationError()
 
 
@@ -238,15 +255,18 @@ def _consume_cached_entry(short_code: str, entry: cache_service.CacheLookupResul
     if not entry.hit:
         return None
     if entry.is_negative:
+        REDIRECTS_TOTAL.labels(link_type="unknown", cache_outcome="negative_hit", outcome="not_found").inc()
         logger.debug("NEGATIVE CACHE HIT: %s", short_code)
         raise ShortLinkNotFoundError()
     if entry.expires_at_ts is not None and time.time() >= entry.expires_at_ts:
+        REDIRECTS_TOTAL.labels(link_type="anonymous", cache_outcome="positive_hit", outcome="expired").inc()
         logger.debug("Cached short code %s has reached expiration boundary.", short_code)
         raise ShortLinkNotFoundError()
     if entry.url:
         url_id = entry.url_id
         if url_id is None:
             url_id = _backfill_legacy_cache_url_id(short_code, entry)
+        REDIRECTS_TOTAL.labels(link_type="anonymous", cache_outcome="positive_hit", outcome="redirected").inc()
         logger.debug("CACHE HIT: %s -> %s", short_code, sanitize_url_for_log(entry.url))
         return ResolvedRedirect(url_id=url_id, original_url=entry.url, cache_hit=True)
     return None
@@ -277,10 +297,12 @@ def resolve_short_url_with_meta(short_code: str) -> ResolvedRedirect:
             redis_healthy = False
 
         logger.info("CACHE MISS: %s. Querying PostgreSQL...", short_code)
+        miss_label = "miss" if redis_healthy else "redis_unavailable"
         row = url_repository.get_url_by_short_code(short_code)
         if not row:
             if redis_healthy:
                 cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
+            REDIRECTS_TOTAL.labels(link_type="unknown", cache_outcome=miss_label, outcome="not_found").inc()
             raise ShortLinkNotFoundError()
 
         url_id: Optional[int] = None
@@ -293,10 +315,13 @@ def resolve_short_url_with_meta(short_code: str) -> ResolvedRedirect:
         else:
             url_id, original_url, expires_at, is_owned, is_disabled = row
 
+        link_type = "owned" if is_owned else "anonymous"
+
         if is_disabled:
             logger.debug("Short code %s is deactivated or deleted.", short_code)
             if redis_healthy:
                 cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
+            REDIRECTS_TOTAL.labels(link_type=link_type, cache_outcome=miss_label, outcome="disabled").inc()
             raise ShortLinkNotFoundError()
 
         if expires_at is not None:
@@ -305,6 +330,7 @@ def resolve_short_url_with_meta(short_code: str) -> ResolvedRedirect:
                 logger.debug("Short code %s has expired.", short_code)
                 if redis_healthy:
                     cache_service.set_negative_cache(short_code, settings.CACHE_NEGATIVE_TTL_SECONDS)
+                REDIRECTS_TOTAL.labels(link_type=link_type, cache_outcome=miss_label, outcome="expired").inc()
                 raise ShortLinkNotFoundError()
             remaining_floor = math.floor((expires_at - now_utc).total_seconds())
             cache_ttl = min(remaining_floor, settings.DEFAULT_CACHE_TTL_SECONDS)
@@ -327,6 +353,7 @@ def resolve_short_url_with_meta(short_code: str) -> ResolvedRedirect:
                     cache_ttl,
                     expires_at=expires_at,
                 )
+        REDIRECTS_TOTAL.labels(link_type=link_type, cache_outcome=miss_label, outcome="redirected").inc()
         return ResolvedRedirect(url_id=url_id, original_url=original_url, cache_hit=False)
 
 
@@ -396,6 +423,7 @@ def get_user_link(*, short_code: str, owner_id: int) -> OwnedLinkResponse:
     """Fetch a single owned non-deleted link or raise 404."""
     row = url_repository.get_owned_link(short_code, owner_id)
     if not row:
+        SECURITY_REJECTIONS_TOTAL.labels(category="link_not_owned_or_missing").inc()
         raise ShortLinkNotFoundError("Short link not found")
     return _to_owned_link_response(row, datetime.now(timezone.utc))
 
@@ -426,6 +454,7 @@ def patch_user_link(
         is_active=payload.is_active,
     )
     if not updated:
+        SECURITY_REJECTIONS_TOTAL.labels(category="link_not_owned_or_missing").inc()
         raise ShortLinkNotFoundError("Short link not found")
 
     cache_service.delete_cache_entry(short_code)
@@ -437,6 +466,7 @@ def delete_user_link(*, short_code: str, owner_id: int) -> None:
     """Soft-delete an owned link while permanently retaining its alias and clearing cache."""
     deleted = url_repository.soft_delete_owned_link(short_code, owner_id)
     if not deleted:
+        SECURITY_REJECTIONS_TOTAL.labels(category="link_not_owned_or_missing").inc()
         raise ShortLinkNotFoundError("Short link not found")
 
     cache_service.delete_cache_entry(short_code)

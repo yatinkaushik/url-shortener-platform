@@ -3,7 +3,7 @@
 # ). Never targets primary ports, volumes, or databases.
 services:
   backend:
-    command: ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-2} --timeout-keep-alive 30"]
+    command: ["sh", "-c", "rm -rf /tmp/prom_multiproc && mkdir -p /tmp/prom_multiproc && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-2} --timeout-keep-alive 30"]
     environment:
       UVICORN_WORKERS: "${UVICORN_WORKERS:-2}"
       DB_POOL_MIN_SIZE: "2"

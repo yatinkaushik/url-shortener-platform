@@ -12,6 +12,7 @@ from app.core.exceptions import (
     InvalidCredentialsError,
 )
 from app.core.logging import hash_ip_for_log
+from app.core.metrics import AUTH_EVENTS_TOTAL
 from app.core.security import (
     DUMMY_PASSWORD_HASH,
     generate_csrf_secret,
@@ -89,9 +90,11 @@ def register_user(
     try:
         user = auth_repository.create_user(normalized_email, password_hash)
     except UniqueViolation as exc:
+        AUTH_EVENTS_TOTAL.labels(action="register", outcome="conflict").inc()
         logger.info("Registration rejected for existing normalized email hash=%s", hash_ip_for_log(normalized_email))
         raise EmailAlreadyRegisteredError() from exc
 
+    AUTH_EVENTS_TOTAL.labels(action="register", outcome="success").inc()
     logger.info("Registered new account hash=%s", hash_ip_for_log(normalized_email))
     return _new_session_for_user(
         user_id=user["id"],
@@ -116,16 +119,19 @@ def login_user(
     user = auth_repository.get_user_by_email(normalized_email)
     if not user:
         verify_password(DUMMY_PASSWORD_HASH, password)
+        AUTH_EVENTS_TOTAL.labels(action="login", outcome="invalid_credentials").inc()
         logger.warning("Failed login attempt (unknown account) hash=%s", hash_ip_for_log(normalized_email))
         raise InvalidCredentialsError()
 
     if not user["is_active"] or not verify_password(user["password_hash"], password):
+        AUTH_EVENTS_TOTAL.labels(action="login", outcome="invalid_credentials").inc()
         logger.warning("Failed login attempt hash=%s", hash_ip_for_log(normalized_email))
         raise InvalidCredentialsError()
 
     if password_needs_rehash(user["password_hash"]):
         auth_repository.update_user_password_hash(user["id"], hash_password(password))
 
+    AUTH_EVENTS_TOTAL.labels(action="login", outcome="success").inc()
     logger.info("Successful login hash=%s", hash_ip_for_log(normalized_email))
     return _new_session_for_user(
         user_id=user["id"],
@@ -149,6 +155,7 @@ def change_user_password(
     """
     user = auth_repository.get_user_by_email(auth_ctx.email)
     if not user or not verify_password(user["password_hash"], current_password):
+        AUTH_EVENTS_TOTAL.labels(action="password_change", outcome="invalid_credentials").inc()
         logger.warning("Password change denied (bad current password) hash=%s", hash_ip_for_log(auth_ctx.email))
         raise InvalidCredentialsError("Current password is incorrect.")
 
@@ -157,6 +164,7 @@ def change_user_password(
 
     new_hash = hash_password(new_password)
     auth_repository.update_password_and_revoke_sessions(user["id"], new_hash)
+    AUTH_EVENTS_TOTAL.labels(action="password_change", outcome="success").inc()
     logger.info("Password changed and all prior sessions revoked hash=%s", hash_ip_for_log(auth_ctx.email))
     return _new_session_for_user(
         user_id=user["id"],

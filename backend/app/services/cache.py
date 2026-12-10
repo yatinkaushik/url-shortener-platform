@@ -6,13 +6,18 @@ import random
 import time
 from typing import Optional
 
+from app.core.metrics import (
+    CACHE_CIRCUIT_BREAKER_EVENTS_TOTAL,
+    CACHE_CIRCUIT_BREAKER_OPEN,
+    CACHE_OPERATIONS_TOTAL,
+)
 from app.db.connection import redis_client
 
 logger = logging.getLogger("url_shortener")
 
 NEGATIVE_CACHE_SENTINEL = "__URL_SHORTENER_NEGATIVE_CACHE__"
 _CACHE_CIRCUIT_COOLDOWN_SECONDS = 2.0
-_circuit_state = {"client_id": 0, "open_until": 0.0}
+_circuit_state = {"client_id": 0, "open_until": 0.0, "was_open": False}
 
 
 def _is_circuit_open() -> bool:
@@ -20,13 +25,29 @@ def _is_circuit_open() -> bool:
     if _circuit_state["client_id"] != cur_id:
         _circuit_state["client_id"] = cur_id
         _circuit_state["open_until"] = 0.0
+        _circuit_state["was_open"] = False
+        CACHE_CIRCUIT_BREAKER_OPEN.set(0)
         return False
-    return time.monotonic() < _circuit_state["open_until"]
+    now = time.monotonic()
+    if now < _circuit_state["open_until"]:
+        return True
+    if _circuit_state["was_open"]:
+        _circuit_state["was_open"] = False
+        CACHE_CIRCUIT_BREAKER_OPEN.set(0)
+        CACHE_CIRCUIT_BREAKER_EVENTS_TOTAL.labels(event="recovered").inc()
+    return False
 
 
 def _trip_circuit() -> None:
-    _circuit_state["client_id"] = id(redis_client)
-    _circuit_state["open_until"] = time.monotonic() + _CACHE_CIRCUIT_COOLDOWN_SECONDS
+    now = time.monotonic()
+    cur_id = id(redis_client)
+    already_open = _circuit_state["client_id"] == cur_id and now < _circuit_state["open_until"]
+    _circuit_state["client_id"] = cur_id
+    _circuit_state["open_until"] = now + _CACHE_CIRCUIT_COOLDOWN_SECONDS
+    _circuit_state["was_open"] = True
+    CACHE_CIRCUIT_BREAKER_OPEN.set(1)
+    if not already_open:
+        CACHE_CIRCUIT_BREAKER_EVENTS_TOTAL.labels(event="opened").inc()
 
 
 @dataclass(frozen=True)
@@ -46,18 +67,22 @@ def get_cache_entry(short_code: str) -> CacheLookupResult:
     using a short per-process cooldown to avoid repeated socket timeouts.
     """
     if _is_circuit_open():
+        CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="circuit_open").inc()
         return CacheLookupResult(hit=False, redis_ok=False)
     try:
         raw = redis_client.get(f"url:{short_code}")
     except Exception as exc:
         _trip_circuit()
+        CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="error").inc()
         logger.warning("Redis lookup failed for %s: %s", short_code, type(exc).__name__)
         return CacheLookupResult(hit=False, redis_ok=False)
 
     if raw is None:
+        CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="miss").inc()
         return CacheLookupResult(hit=False)
 
     if raw == NEGATIVE_CACHE_SENTINEL:
+        CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="negative_hit").inc()
         return CacheLookupResult(hit=True, is_negative=True)
 
     if raw.startswith("{"):
@@ -68,6 +93,7 @@ def get_cache_entry(short_code: str) -> CacheLookupResult:
             raw_id = payload.get("id")
             url_id = int(raw_id) if isinstance(raw_id, int) and raw_id > 0 else None
             if isinstance(url, str) and url.startswith(("http://", "https://")):
+                CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="hit").inc()
                 return CacheLookupResult(
                     hit=True,
                     is_negative=False,
@@ -76,12 +102,15 @@ def get_cache_entry(short_code: str) -> CacheLookupResult:
                     url_id=url_id,
                 )
         except Exception:
+            CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="parse_error").inc()
             return CacheLookupResult(hit=False)
 
     # Backward compatibility for plain cached HTTP(S) URLs
     if raw.startswith(("http://", "https://")):
+        CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="hit").inc()
         return CacheLookupResult(hit=True, is_negative=False, url=raw, expires_at_ts=None)
 
+    CACHE_OPERATIONS_TOTAL.labels(operation="get", outcome="miss").inc()
     return CacheLookupResult(hit=False)
 
 
@@ -98,6 +127,8 @@ def set_cached_url(
     Overwrites any existing negative-cache sentinel.
     """
     if ttl_seconds < 1 or _is_circuit_open():
+        if _is_circuit_open():
+            CACHE_OPERATIONS_TOTAL.labels(operation="set", outcome="circuit_open").inc()
         return False
 
     # Apply tiny downward jitter (max 60s) on long-lived TTLs to prevent synchronized stampedes
@@ -116,9 +147,11 @@ def set_cached_url(
     payload = json.dumps(payload_dict, separators=(",", ":"))
     try:
         redis_client.set(f"url:{short_code}", payload, ex=effective_ttl)
+        CACHE_OPERATIONS_TOTAL.labels(operation="set", outcome="ok").inc()
         return True
     except Exception as exc:
         _trip_circuit()
+        CACHE_OPERATIONS_TOTAL.labels(operation="set", outcome="error").inc()
         logger.warning("Failed to cache %s in Redis: %s", short_code, type(exc).__name__)
         return False
 
@@ -129,9 +162,11 @@ def set_negative_cache(short_code: str, ttl_seconds: int) -> bool:
     cannot overwrite a concurrently created positive URL entry.
     """
     if ttl_seconds < 1 or _is_circuit_open():
+        if _is_circuit_open():
+            CACHE_OPERATIONS_TOTAL.labels(operation="set_negative", outcome="circuit_open").inc()
         return False
     try:
-        return bool(
+        stored = bool(
             redis_client.set(
                 f"url:{short_code}",
                 NEGATIVE_CACHE_SENTINEL,
@@ -139,8 +174,11 @@ def set_negative_cache(short_code: str, ttl_seconds: int) -> bool:
                 nx=True,
             )
         )
+        CACHE_OPERATIONS_TOTAL.labels(operation="set_negative", outcome="ok").inc()
+        return stored
     except Exception as exc:
         _trip_circuit()
+        CACHE_OPERATIONS_TOTAL.labels(operation="set_negative", outcome="error").inc()
         logger.warning("Failed to set negative cache for %s: %s", short_code, type(exc).__name__)
         return False
 
@@ -152,7 +190,9 @@ def delete_cache_entry(short_code: str) -> bool:
     """
     try:
         redis_client.delete(f"url:{short_code}")
+        CACHE_OPERATIONS_TOTAL.labels(operation="delete", outcome="ok").inc()
         return True
     except Exception as exc:
+        CACHE_OPERATIONS_TOTAL.labels(operation="delete", outcome="error").inc()
         logger.warning("Failed to delete cache entry for %s: %s", short_code, type(exc).__name__)
         return False

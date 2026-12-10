@@ -10,7 +10,7 @@
 | Asset | Sensitivity / Value | Storage / Transit |
 | :--- | :--- | :--- |
 | **PostgreSQL Database (`users`, `user_sessions`, `urls`, `click_events`)** | Account identities, Argon2id digests, SHA-256 session digests, per-session CSRF secrets, ownership & lifecycle state, pseudonymized click analytics events | `postgres` container (`url-shortener_postgres_data` volume) |
-| **Database Credentials (`urladmin`, `shortener_app`, `shortener_worker`)** | High: `urladmin` owns schema/migrations; `shortener_app` holds table + column-scoped API grants; `shortener_worker` accesses `click_events` only | `.env` (gitignored), Compose runtime/worker/migrator env vars |
+| **Database Credentials (`urladmin`, `shortener_app`, `shortener_worker`, `shortener_monitor`)** | High: `urladmin` owns schema/migrations; `shortener_app` holds table + column-scoped API grants; `shortener_worker` accesses `click_events` only; `shortener_monitor` holds `pg_monitor` metadata only with zero table grants | `.env` (gitignored), Compose runtime/worker/migrator/exporter env vars |
 | **Cache (`url:*`), Rate-Limit (`ratelimit:*`), & Analytics Stream Redis** | Disposable URL cache separated from non-evicting rate-limit counters and bounded AOF-backed click event stream (`analytics:clicks`) | `redis` (`allkeys-lru`), `redis-ratelimit` (`noeviction`), & `redis-analytics` (`noeviction`) |
 | **Cryptographic Keys (`CSRF_SECRET_KEY`, `ANALYTICS_HMAC_SECRET`)** | Independent HMAC keys separating request-forgery protection from daily-rotated visitor pseudonymization (`>=32` bytes validated in prod) | `.env` (gitignored), `backend` runtime env only |
 | **Short-Code & Alias Namespace (`3–32` chars)** | Collision integrity, non-predictability of random Base62 (`[0-9a-zA-Z]{7}`, `62^7 ≈ 3.52 × 10^12`), and route non-shadowing | `secrets.choice` + `alias_validator.py` + `chk_urls_short_code_format` |
@@ -102,5 +102,5 @@ This service returns HTTP `302 Found` with a `Location` header; **the backend ne
 
 ## 5. Security Assumptions for Local vs. Public Deployment
 
-- **Local Development:** Bound strictly to `127.0.0.1:8081`; `postgres` and `redis` ports are not published to the host; `.env` remains local and gitignored.
-- **Future Public Deployment:** Requires HTTPS termination with HSTS, a real-IP trusted-CDN configuration, Redis password/ACL (`REDIS_URL` with auth), external WAF/DDoS protection, and phishing/malware URL reputation checks.
+- **Local Development:** Bound strictly to `127.0.0.1:8081` (`gateway`), `127.0.0.1:9090` (`prometheus`), and `127.0.0.1:3000` (`grafana`, auth enabled, anonymous access disabled); `postgres` and `redis` ports are not published to the host; `/metrics` and `/internal/` return `404` on the public gateway; no Docker socket mount or privileged monitoring container is used; `.env` remains local and gitignored.
+- **Future Public Deployment:** Requires HTTPS termination with HSTS, a real-IP trusted-CDN configuration, Redis password/ACL (`REDIS_URL` with auth), keeping Prometheus/Grafana/exporters on an internal VPN/management network rather than public ingress, external WAF/DDoS protection, and phishing/malware URL reputation checks.

@@ -1,12 +1,14 @@
 import logging
+import time
 from contextlib import contextmanager
 from typing import Generator
 
 import psycopg
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 import redis
 
 from app.core.config import settings
+from app.core.metrics import DB_ERRORS_TOTAL, DB_POOL_TIMEOUTS_TOTAL, DB_POOL_WAIT_SECONDS, DB_QUERY_DURATION_SECONDS
 
 logger = logging.getLogger("url_shortener")
 
@@ -81,15 +83,57 @@ def close_resources() -> None:
             logger.warning("Error closing %s Redis client: %s", label, type(exc).__name__)
 
 
+def _acquire_from_pool(pool: ConnectionPool, pool_name: str) -> Generator[psycopg.Connection, None, None]:
+    wait_start = time.perf_counter()
+    try:
+        ctx = pool.connection()
+        conn = ctx.__enter__()
+    except PoolTimeout:
+        DB_POOL_WAIT_SECONDS.labels(pool=pool_name).observe(max(0.0, time.perf_counter() - wait_start))
+        DB_POOL_TIMEOUTS_TOTAL.labels(pool=pool_name).inc()
+        raise
+    except psycopg.Error as exc:
+        DB_ERRORS_TOTAL.labels(pool=pool_name, error_type=type(exc).__name__).inc()
+        raise
+    DB_POOL_WAIT_SECONDS.labels(pool=pool_name).observe(max(0.0, time.perf_counter() - wait_start))
+    try:
+        yield conn
+    except psycopg.Error as exc:
+        DB_ERRORS_TOTAL.labels(pool=pool_name, error_type=type(exc).__name__).inc()
+        ctx.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    except BaseException as exc:
+        ctx.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        ctx.__exit__(None, None, None)
+
+
 @contextmanager
 def get_db_connection() -> Generator[psycopg.Connection, None, None]:
     """Acquire and release a PostgreSQL connection from the primary pool safely."""
-    with db_pool.connection() as connection:
-        yield connection
+    yield from _acquire_from_pool(db_pool, "primary")
 
 
 @contextmanager
 def get_analytics_db_connection() -> Generator[psycopg.Connection, None, None]:
     """Acquire and release a PostgreSQL connection from the bounded analytics pool safely."""
-    with analytics_db_pool.connection() as connection:
-        yield connection
+    yield from _acquire_from_pool(analytics_db_pool, "analytics")
+
+
+@contextmanager
+def observe_db_query(pool_name: str, operation: str) -> Generator[None, None, None]:
+    """Record bounded database query latency and error counts by operation."""
+    start = time.perf_counter()
+    try:
+        yield
+    except psycopg.errors.QueryCanceled as exc:
+        DB_ERRORS_TOTAL.labels(pool=pool_name, error_type="query_timeout").inc()
+        raise
+    except psycopg.Error as exc:
+        DB_ERRORS_TOTAL.labels(pool=pool_name, error_type=type(exc).__name__).inc()
+        raise
+    finally:
+        DB_QUERY_DURATION_SECONDS.labels(pool=pool_name, operation=operation).observe(
+            max(0.0, time.perf_counter() - start)
+        )

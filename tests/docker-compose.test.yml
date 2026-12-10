@@ -61,6 +61,8 @@ services:
       APP_DB_PASSWORD: test_app_pass
       WORKER_DB_USER: test_worker
       WORKER_DB_PASSWORD: test_worker_pass
+      MONITOR_DB_USER: test_monitor
+      MONITOR_DB_PASSWORD: test_monitor_pass
     depends_on:
       postgres:
         condition: service_healthy
@@ -96,7 +98,11 @@ services:
       APP_ENV: testing
       ENABLE_API_DOCS: "true"
       RUN_MIGRATIONS_ON_STARTUP: "false"
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+      METRICS_ENABLED: "true"
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prom_multiproc
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    command: ["sh", "-c", "rm -rf /tmp/prom_multiproc && mkdir -p /tmp/prom_multiproc && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -130,6 +136,9 @@ services:
       ANALYTICS_RETENTION_DAYS: "90"
       ANALYTICS_CLAIM_IDLE_MS: "2000"
       APP_ENV: testing
+      METRICS_ENABLED: "true"
+      ANALYTICS_WORKER_METRICS_PORT: "9101"
+      LOG_FORMAT: json
     depends_on:
       postgres:
         condition: service_healthy

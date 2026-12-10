@@ -1,0 +1,244 @@
+groups:
+  - name: url_shortener_sli_recordings
+    interval: 15s
+    rules:
+      - record: url_shortener:redirect_rps:rate5m
+        expr: sum(rate(url_shortener_http_requests_total{route="/{short_code}"}[5m]))
+
+      - record: url_shortener:redirect_5xx_ratio:rate5m
+        expr: >
+          (sum(rate(url_shortener_http_requests_total{route="/{short_code}",status_class="5xx"}[5m])) or vector(0))
+          /
+          clamp_min(sum(rate(url_shortener_http_requests_total{route="/{short_code}"}[5m])), 1e-9)
+
+      - record: url_shortener:api_5xx_ratio:rate5m
+        expr: >
+          (sum(rate(url_shortener_http_requests_total{route=~"/api/.*",status_class="5xx"}[5m])) or vector(0))
+          /
+          clamp_min(sum(rate(url_shortener_http_requests_total{route=~"/api/.*",status_class=~"2xx|3xx|5xx"}[5m])), 1e-9)
+
+      - record: url_shortener:redirect_p95_seconds:rate5m
+        expr: histogram_quantile(0.95, sum by (le) (rate(url_shortener_redirect_duration_seconds_bucket{cache_outcome=~"hit|miss"}[5m])))
+
+      - record: url_shortener:redirect_cache_hit_ratio:rate5m
+        expr: >
+          sum(rate(url_shortener_redirects_total{cache_outcome="positive_hit",outcome="redirected"}[5m]))
+          /
+          clamp_min(
+            sum(rate(url_shortener_redirects_total{cache_outcome=~"positive_hit|miss|redis_unavailable",outcome="redirected"}[5m])),
+            1e-9
+          )
+
+  - name: url_shortener_service_alerts
+    rules:
+      - alert: BackendDown
+        expr: up{job="backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: backend
+        annotations:
+          summary: "FastAPI backend target is unreachable"
+          description: "Prometheus failed to scrape backend:8000/metrics for 1 minute."
+          runbook: "docs/runbooks/01-backend-down.md"
+
+      - alert: RedirectHigh5xxRate
+        expr: >
+          sum(rate(url_shortener_http_requests_total{route="/{short_code}",status_class="5xx"}[5m])) > 0.05
+          and (
+            sum(rate(url_shortener_http_requests_total{route="/{short_code}",status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(url_shortener_http_requests_total{route="/{short_code}"}[5m])), 1e-9)
+          ) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+          service: backend
+        annotations:
+          summary: "Redirect 5xx error ratio exceeds 1%"
+          description: "Public short-link redirects are returning >1% server errors over 5 minutes."
+          runbook: "docs/runbooks/02-redirect-5xx-and-latency.md"
+
+      - alert: ApiHigh5xxRate
+        expr: >
+          sum(rate(url_shortener_http_requests_total{route=~"/api/.*",status_class="5xx"}[5m])) > 0.02
+          and (
+            sum(rate(url_shortener_http_requests_total{route=~"/api/.*",status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(url_shortener_http_requests_total{route=~"/api/.*",status_class=~"2xx|3xx|5xx"}[5m])), 1e-9)
+          ) > 0.02
+        for: 2m
+        labels:
+          severity: critical
+          service: backend
+        annotations:
+          summary: "API 5xx error ratio exceeds 2%"
+          description: "Authenticated or shortening API endpoints are returning >2% 5xx errors."
+          runbook: "docs/runbooks/03-api-5xx-spike.md"
+
+      - alert: RedirectLatencyHigh
+        expr: >
+          sum(rate(url_shortener_redirect_duration_seconds_count{cache_outcome=~"hit|miss"}[5m])) > 0.5
+          and url_shortener:redirect_p95_seconds:rate5m > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: backend
+        annotations:
+          summary: "Redirect p95 latency exceeds 50 ms"
+          description: "p95 redirect latency is {{ $value | printf \"%.3f\" }}s (target <20ms locally, warn >50ms)."
+          runbook: "docs/runbooks/02-redirect-5xx-and-latency.md"
+
+      - alert: AnalyticsLatencyHigh
+        expr: >
+          sum(rate(url_shortener_http_request_duration_seconds_count{route=~"/api/v1/analytics.*"}[5m])) > 0.05
+          and histogram_quantile(0.95, sum by (le) (rate(url_shortener_http_request_duration_seconds_bucket{route=~"/api/v1/analytics.*"}[5m]))) > 0.75
+        for: 5m
+        labels:
+          severity: warning
+          service: analytics-api
+        annotations:
+          summary: "Analytics API p95 latency exceeds 750 ms"
+          description: "Analytics reporting queries are exceeding 750 ms at p95."
+          runbook: "docs/runbooks/04-analytics-query-slowdown.md"
+
+      - alert: AnalyticsAdmissionShedding
+        expr: sum(rate(url_shortener_analytics_admission_total{outcome="busy_rejected"}[5m])) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+          service: analytics-api
+        annotations:
+          summary: "Analytics admission semaphore shedding concurrent queries"
+          description: "Concurrent analytics requests are exceeding ANALYTICS_MAX_CONCURRENT_QUERIES and receiving HTTP 503."
+          runbook: "docs/runbooks/04-analytics-query-slowdown.md"
+
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: postgres
+        annotations:
+          summary: "PostgreSQL database is unreachable"
+          description: "postgres-exporter reports pg_up == 0 for 1 minute."
+          runbook: "docs/runbooks/05-postgres-down.md"
+
+      - alert: PostgresPoolExhaustionWaiting
+        expr: >
+          sum by (pool) (url_shortener_db_pool_connections{state="waiting"}) > 0
+          or sum by (pool) (rate(url_shortener_db_pool_timeouts_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: postgres
+        annotations:
+          summary: "Backend database connection pool {{ $labels.pool }} has queued/timed-out callers"
+          description: "psycopg ConnectionPool {{ $labels.pool }} has waiting threads or PoolTimeout errors."
+          runbook: "docs/runbooks/06-db-pool-exhaustion.md"
+
+      - alert: PostgresHighActiveConnections
+        expr: >
+          (pg_stat_activity_count{datname="urlshortener"} / clamp_min(pg_settings_max_connections, 1)) > 0.8
+        for: 3m
+        labels:
+          severity: warning
+          service: postgres
+        annotations:
+          summary: "PostgreSQL connection utilization exceeds 80%"
+          description: "Database urlshortener connections are above 80% of max_connections."
+          runbook: "docs/runbooks/06-db-pool-exhaustion.md"
+
+      - alert: CacheCircuitBreakerOpen
+        expr: max(url_shortener_cache_circuit_breaker_open) == 1
+        for: 1m
+        labels:
+          severity: warning
+          service: redis-cache
+        annotations:
+          summary: "URL cache Redis circuit breaker is OPEN"
+          description: "Backend workers tripped the URL cache circuit breaker and are falling back to PostgreSQL."
+          runbook: "docs/runbooks/07-cache-redis-outage.md"
+
+      - alert: RedisInstanceDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: redis
+        annotations:
+          summary: "Redis instance {{ $labels.redis_role }} is unreachable"
+          description: "redis_exporter cannot connect to {{ $labels.redis_role }} Redis."
+          runbook: "docs/runbooks/08-redis-instance-down.md"
+
+      - alert: RedisHighMemoryUsage
+        expr: >
+          redis_memory_max_bytes > 0
+          and (redis_memory_used_bytes / clamp_min(redis_memory_max_bytes, 1)) > 0.85
+        for: 3m
+        labels:
+          severity: warning
+          service: redis
+        annotations:
+          summary: "Redis {{ $labels.redis_role }} memory usage above 85%"
+          description: "Redis {{ $labels.redis_role }} has exceeded 85% of configured maxmemory."
+          runbook: "docs/runbooks/09-redis-memory-pressure.md"
+
+      - alert: RedisRateLimitFailClosed
+        expr: sum(increase(url_shortener_rate_limit_decisions_total{outcome="fail_closed"}[2m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: redis-ratelimit
+        annotations:
+          summary: "Fail-closed rate limiting active due to Redis rate-limit error"
+          description: "Shortening and auth mutations are failing closed (HTTP 503) because redis-ratelimit is unavailable."
+          runbook: "docs/runbooks/10-rate-limit-redis-outage.md"
+
+      - alert: AnalyticsWorkerDown
+        expr: up{job="analytics-worker"} == 0 or url_shortener_analytics_worker_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: analytics-worker
+        annotations:
+          summary: "Analytics stream consumer worker is down"
+          description: "Prometheus cannot scrape analytics-worker:9101 or worker reports down."
+          runbook: "docs/runbooks/11-analytics-worker-down.md"
+
+      - alert: AnalyticsStreamBacklogGrowing
+        expr: >
+          url_shortener_analytics_stream_consumer_lag > 2000
+          or url_shortener_analytics_stream_pending_oldest_age_seconds > 60
+        for: 3m
+        labels:
+          severity: warning
+          service: analytics-worker
+        annotations:
+          summary: "Analytics stream consumer lag or pending age is elevated"
+          description: "Unprocessed analytics clicks are backing up or lingering unacknowledged in the PEL."
+          runbook: "docs/runbooks/12-analytics-backlog-lag.md"
+
+      - alert: AnalyticsDlqMessagesPresent
+        expr: sum(increase(url_shortener_analytics_worker_events_processed_total{result=~"malformed|integrity_dlq|max_retries_dlq"}[5m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: analytics-worker
+        annotations:
+          summary: "Analytics click events were routed to dead-letter stream"
+          description: "Worker diverted failed or malformed stream events into click_events:dlq."
+          runbook: "docs/runbooks/13-analytics-dlq-growth.md"
+
+      - alert: SecurityAbuseSpike
+        expr: >
+          sum(rate(url_shortener_rate_limit_decisions_total{outcome="rejected"}[5m])) > 1
+          or sum(rate(url_shortener_security_rejections_total{category="csrf"}[5m])) > 0.5
+        for: 3m
+        labels:
+          severity: warning
+          service: security
+        annotations:
+          summary: "Sustained rate-limit or CSRF rejection spike"
+          description: "Elevated client throttling (HTTP 429) or CSRF rejections observed."
+          runbook: "docs/runbooks/14-security-abuse-spike.md"

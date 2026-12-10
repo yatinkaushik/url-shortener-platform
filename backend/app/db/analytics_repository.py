@@ -5,7 +5,7 @@ import psycopg
 from psycopg import sql
 
 from app.core.config import settings
-from app.db.connection import get_analytics_db_connection, get_db_connection
+from app.db.connection import get_analytics_db_connection, get_db_connection, observe_db_query
 
 
 def insert_click_events_batch(
@@ -269,17 +269,19 @@ def query_analytics_report(
         """
     ).format(where_clause=where_sql, union_branches=union_sql)
 
-    with get_analytics_db_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                sql.SQL("SET LOCAL statement_timeout = {}; SET LOCAL work_mem = {};").format(
-                    sql.Literal(f"{settings.ANALYTICS_QUERY_TIMEOUT_MS}ms"),
-                    sql.Literal(f"{settings.ANALYTICS_QUERY_WORK_MEM_MB}MB"),
+    report_op = "report_overview" if url_id is None else "report_link"
+    with observe_db_query("analytics", report_op):
+        with get_analytics_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL("SET LOCAL statement_timeout = {}; SET LOCAL work_mem = {};").format(
+                        sql.Literal(f"{settings.ANALYTICS_QUERY_TIMEOUT_MS}ms"),
+                        sql.Literal(f"{settings.ANALYTICS_QUERY_WORK_MEM_MB}MB"),
+                    )
                 )
-            )
-            cursor.execute(full_query, [*base_params, trunc_unit])
-            rows = cursor.fetchall()
-        connection.rollback()
+                cursor.execute(full_query, [*base_params, trunc_unit])
+                rows = cursor.fetchall()
+            connection.rollback()
 
     total_clicks = 0
     human_clicks = 0
@@ -379,17 +381,18 @@ def query_analytics_export_rows(
         clauses.append(sql.SQL("c.is_bot = FALSE"))
     where_sql = sql.SQL(" AND ").join(clauses)
 
-    with get_analytics_db_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                sql.SQL("SET LOCAL statement_timeout = {}; SET LOCAL work_mem = {};").format(
-                    sql.Literal(f"{settings.ANALYTICS_QUERY_TIMEOUT_MS}ms"),
-                    sql.Literal(f"{settings.ANALYTICS_QUERY_WORK_MEM_MB}MB"),
+    with observe_db_query("analytics", "export"):
+        with get_analytics_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL("SET LOCAL statement_timeout = {}; SET LOCAL work_mem = {};").format(
+                        sql.Literal(f"{settings.ANALYTICS_QUERY_TIMEOUT_MS}ms"),
+                        sql.Literal(f"{settings.ANALYTICS_QUERY_WORK_MEM_MB}MB"),
+                    )
                 )
-            )
-            cursor.execute(
-                sql.SQL(
-                    """
+                cursor.execute(
+                    sql.SQL(
+                        """
                     SELECT
                         to_char(day_naive, 'YYYY-MM-DD') AS day_utc,
                         short_code,
@@ -420,11 +423,11 @@ def query_analytics_export_rows(
                     ORDER BY 1 DESC, clicks DESC, short_code ASC
                     LIMIT %s;
                     """
-                ).format(where_sql),
-                [*params, limit],
-            )
-            rows = cursor.fetchall()
-        connection.rollback()
+                    ).format(where_sql),
+                    [*params, limit],
+                )
+                rows = cursor.fetchall()
+            connection.rollback()
 
     return [
         {

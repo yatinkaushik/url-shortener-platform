@@ -1,14 +1,19 @@
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timedelta, timezone
 import io
 import json
 import re
+import threading
 from typing import Optional, Tuple
 
 from fastapi import HTTPException
+import psycopg
+from psycopg_pool import PoolTimeout
 
 from app.core.config import settings
 from app.core.exceptions import ShortLinkNotFoundError
+from app.core.metrics import ANALYTICS_ADMISSION_TOTAL, ANALYTICS_API_REQUESTS_TOTAL
 from app.db import analytics_repository
 from app.schemas.analytics import (
     AnalyticsOverviewResponse,
@@ -20,6 +25,53 @@ from app.schemas.analytics import (
 
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _UNIQUE_METHOD = "daily_rotated_hmac_upper_bound"
+
+_adm_lock = threading.Lock()
+_adm_limit = max(1, settings.ANALYTICS_MAX_CONCURRENT_QUERIES)
+_adm_active = 0
+_adm_sem = threading.BoundedSemaphore(_adm_limit)
+
+
+@contextmanager
+def _admitted_analytics_query(endpoint: str):
+    """
+    Bound concurrent heavy analytical PostgreSQL queries per worker process so concurrent
+    reporting traffic queues briefly and sheds excess load gracefully with HTTP 503
+    instead of triggering PostgreSQL statement timeouts (Phase 8 mixed-load finding).
+    """
+    global _adm_limit, _adm_active, _adm_sem
+    with _adm_lock:
+        configured = max(1, settings.ANALYTICS_MAX_CONCURRENT_QUERIES)
+        if _adm_active == 0 and _adm_limit != configured:
+            _adm_limit = configured
+            _adm_sem = threading.BoundedSemaphore(_adm_limit)
+        sem = _adm_sem
+
+    timeout = max(0.05, settings.ANALYTICS_ADMISSION_TIMEOUT_SECONDS)
+    if not sem.acquire(timeout=timeout):
+        ANALYTICS_ADMISSION_TOTAL.labels(outcome="busy_rejected").inc()
+        ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint=endpoint, outcome="busy").inc()
+        raise HTTPException(
+            status_code=503,
+            detail="Analytics service is temporarily busy. Please try again shortly.",
+            headers={"Retry-After": "2"},
+        )
+
+    with _adm_lock:
+        _adm_active += 1
+    ANALYTICS_ADMISSION_TOTAL.labels(outcome="admitted").inc()
+    try:
+        yield
+    except (psycopg.errors.QueryCanceled, PoolTimeout):
+        ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint=endpoint, outcome="timeout").inc()
+        raise
+    except psycopg.Error:
+        ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint=endpoint, outcome="error").inc()
+        raise
+    finally:
+        with _adm_lock:
+            _adm_active = max(0, _adm_active - 1)
+        sem.release()
 
 
 def _parse_bound_timestamp(raw: str, *, is_end: bool) -> datetime:
@@ -141,14 +193,15 @@ def get_overview_analytics(
     include_bots: bool,
 ) -> AnalyticsOverviewResponse:
     start_utc, end_utc, eff_gran = resolve_date_range(start_date, end_date, granularity)
-    agg = analytics_repository.query_analytics_report(
-        owner_id=owner_id,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        granularity=eff_gran,
-        include_bots=include_bots,
-        url_id=None,
-    )
+    with _admitted_analytics_query("overview"):
+        agg = analytics_repository.query_analytics_report(
+            owner_id=owner_id,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            granularity=eff_gran,
+            include_bots=include_bots,
+            url_id=None,
+        )
     series = _zero_fill_series(
         agg["raw_series"],
         start_utc=start_utc,
@@ -162,6 +215,7 @@ def get_overview_analytics(
         end_utc=end_utc,
         series=series,
     )
+    ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint="overview", outcome="ok").inc()
     return AnalyticsOverviewResponse(
         start_date=start_utc,
         end_date=end_utc,
@@ -196,17 +250,19 @@ def get_link_analytics(
 ) -> LinkAnalyticsResponse:
     link = analytics_repository.get_owned_link_for_analytics(short_code, owner_id)
     if not link:
+        ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint="link", outcome="not_found").inc()
         raise ShortLinkNotFoundError("Short link not found")
 
     start_utc, end_utc, eff_gran = resolve_date_range(start_date, end_date, granularity)
-    agg = analytics_repository.query_analytics_report(
-        owner_id=owner_id,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        granularity=eff_gran,
-        include_bots=include_bots,
-        url_id=link["id"],
-    )
+    with _admitted_analytics_query("link"):
+        agg = analytics_repository.query_analytics_report(
+            owner_id=owner_id,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            granularity=eff_gran,
+            include_bots=include_bots,
+            url_id=link["id"],
+        )
     series = _zero_fill_series(
         agg["raw_series"],
         start_utc=start_utc,
@@ -229,6 +285,7 @@ def get_link_analytics(
     else:
         link_status = "active"
 
+    ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint="link", outcome="ok").inc()
     return LinkAnalyticsResponse(
         short_code=link["short_code"],
         short_url=f"{settings.SHORT_BASE_URL}/{link['short_code']}",
@@ -275,25 +332,29 @@ def generate_analytics_export(
     raw IPs, visitor_hash, session tokens, or raw User-Agent strings.
     Returns (content, media_type, filename).
     """
+    endpoint_label = "export_json" if export_format == "json" else "export_csv"
     url_id: Optional[int] = None
     scope_label = "overview"
     if short_code:
         link = analytics_repository.get_owned_link_for_analytics(short_code, owner_id)
         if not link:
+            ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint=endpoint_label, outcome="not_found").inc()
             raise ShortLinkNotFoundError("Short link not found")
         url_id = link["id"]
         scope_label = re.sub(r"[^0-9a-zA-Z_-]", "", short_code) or "link"
 
     start_utc, end_utc, _ = resolve_date_range(start_date, end_date, "day")
-    rows = analytics_repository.query_analytics_export_rows(
-        owner_id=owner_id,
-        start_utc=start_utc,
-        end_utc=end_utc,
-        include_bots=include_bots,
-        url_id=url_id,
-        limit=5000,
-    )
+    with _admitted_analytics_query(endpoint_label):
+        rows = analytics_repository.query_analytics_export_rows(
+            owner_id=owner_id,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            include_bots=include_bots,
+            url_id=url_id,
+            limit=5000,
+        )
 
+    ANALYTICS_API_REQUESTS_TOTAL.labels(endpoint=endpoint_label, outcome="ok").inc()
     if export_format == "json":
         payload = {
             "scope": scope_label,

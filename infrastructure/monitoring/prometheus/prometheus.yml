@@ -1,0 +1,46 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+
+  - job_name: "backend"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]
+
+  - job_name: "analytics-worker"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["analytics-worker:9101"]
+
+  - job_name: "postgres-exporter"
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: "redis"
+    metrics_path: /scrape
+    static_configs:
+      - targets: ["redis://redis:6379"]
+        labels:
+          redis_role: "cache"
+      - targets: ["redis://redis-ratelimit:6379"]
+        labels:
+          redis_role: "ratelimit"
+      - targets: ["redis://redis-analytics:6379"]
+        labels:
+          redis_role: "analytics"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: redis-exporter:9121

@@ -4,7 +4,7 @@ from uuid import UUID
 import uuid
 
 from app.core.logging import sanitize_log_value
-from app.db.connection import get_db_connection
+from app.db.connection import get_db_connection, observe_db_query
 
 
 def create_user(email: str, password_hash: str) -> dict:
@@ -33,17 +33,18 @@ def create_user(email: str, password_hash: str) -> dict:
 
 def get_user_by_email(email: str) -> Optional[dict]:
     """Fetch user authentication record by normalized email."""
-    with get_db_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT id, email, password_hash, is_active, created_at, updated_at, password_changed_at
-                FROM users
-                WHERE email = %s;
-                """,
-                (email,),
-            )
-            row = cursor.fetchone()
+    with observe_db_query("primary", "get_user_by_email"):
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT id, email, password_hash, is_active, created_at, updated_at, password_changed_at
+                    FROM users
+                    WHERE email = %s;
+                    """,
+                    (email,),
+                )
+                row = cursor.fetchone()
     if not row:
         return None
     return {
@@ -146,31 +147,32 @@ def create_session(
 
 def get_active_session_by_token_hash(token_hash: str) -> Optional[dict]:
     """Look up an active, unrevoked, non-expired session joined with its active user."""
-    with get_db_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT
-                    s.id,
-                    s.user_id,
-                    s.csrf_secret,
-                    s.created_at,
-                    s.last_seen_at,
-                    s.idle_expires_at,
-                    s.absolute_expires_at,
-                    u.email,
-                    u.created_at
-                FROM user_sessions s
-                JOIN users u ON u.id = s.user_id
-                WHERE s.token_hash = %s
-                  AND s.revoked_at IS NULL
-                  AND s.idle_expires_at > NOW()
-                  AND s.absolute_expires_at > NOW()
-                  AND u.is_active = TRUE;
-                """,
-                (token_hash,),
-            )
-            row = cursor.fetchone()
+    with observe_db_query("primary", "get_active_session"):
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT
+                        s.id,
+                        s.user_id,
+                        s.csrf_secret,
+                        s.created_at,
+                        s.last_seen_at,
+                        s.idle_expires_at,
+                        s.absolute_expires_at,
+                        u.email,
+                        u.created_at
+                    FROM user_sessions s
+                    JOIN users u ON u.id = s.user_id
+                    WHERE s.token_hash = %s
+                      AND s.revoked_at IS NULL
+                      AND s.idle_expires_at > NOW()
+                      AND s.absolute_expires_at > NOW()
+                      AND u.is_active = TRUE;
+                    """,
+                    (token_hash,),
+                )
+                row = cursor.fetchone()
     if not row:
         return None
     return {

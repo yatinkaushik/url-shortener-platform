@@ -5,7 +5,7 @@ import threading
 from typing import Optional
 import uuid
 
-from fastapi import Request
+from fastapi import BackgroundTasks, Request
 
 from app.core.analytics_parser import (
     classify_user_agent,
@@ -13,14 +13,18 @@ from app.core.analytics_parser import (
     normalize_referrer_host,
 )
 from app.core.config import settings
+from app.core.metrics import ANALYTICS_INGEST_EVENTS_TOTAL, ANALYTICS_INGEST_PENDING_TASKS
 from app.core.rate_limiter import extract_client_ip
 from app.db.connection import analytics_redis_client
 
 logger = logging.getLogger("url_shortener")
 
+MAX_PENDING_INGEST_TASKS = 2000
+
 _metrics_lock = threading.Lock()
 _dropped_events_count = 0
 _enqueued_events_count = 0
+_pending_tasks_count = 0
 
 
 def get_ingest_counters() -> dict[str, int]:
@@ -29,6 +33,7 @@ def get_ingest_counters() -> dict[str, int]:
         return {
             "enqueued": _enqueued_events_count,
             "dropped": _dropped_events_count,
+            "pending": _pending_tasks_count,
         }
 
 
@@ -39,6 +44,23 @@ def _record_enqueue(ok: bool) -> None:
             _enqueued_events_count += 1
         else:
             _dropped_events_count += 1
+
+
+def _try_reserve_pending_slot() -> bool:
+    global _pending_tasks_count
+    with _metrics_lock:
+        if _pending_tasks_count >= MAX_PENDING_INGEST_TASKS:
+            return False
+        _pending_tasks_count += 1
+        ANALYTICS_INGEST_PENDING_TASKS.set(_pending_tasks_count)
+        return True
+
+
+def _release_pending_slot() -> None:
+    global _pending_tasks_count
+    with _metrics_lock:
+        _pending_tasks_count = max(0, _pending_tasks_count - 1)
+        ANALYTICS_INGEST_PENDING_TASKS.set(_pending_tasks_count)
 
 
 def _is_prefetch_request(request: Request) -> bool:
@@ -61,8 +83,12 @@ class ClickEventSnapshot:
 
 def capture_click_snapshot(request: Request, url_id: Optional[int]) -> Optional[ClickEventSnapshot]:
     """Capture minimal header/IP metadata synchronously before returning the HTTP 302."""
-    if not settings.ANALYTICS_ENABLED or url_id is None:
+    if not settings.ANALYTICS_ENABLED:
+        ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="disabled").inc()
         return None
+    if url_id is None:
+        return None
+    ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="eligible").inc()
     return ClickEventSnapshot(
         url_id=url_id,
         occurred_at=datetime.now(timezone.utc),
@@ -76,6 +102,7 @@ def capture_click_snapshot(request: Request, url_id: Optional[int]) -> Optional[
 def submit_click_snapshot(snapshot: ClickEventSnapshot) -> bool:
     """Parse coarse telemetry, hash visitor IP with daily HMAC, and enqueue to Redis Stream."""
     if not settings.ANALYTICS_ENABLED:
+        ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="disabled").inc()
         return False
 
     try:
@@ -110,15 +137,38 @@ def submit_click_snapshot(snapshot: ClickEventSnapshot) -> bool:
             approximate=True,
         )
         _record_enqueue(True)
+        ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="queued").inc()
         return True
     except Exception as exc:
         _record_enqueue(False)
+        ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="dropped").inc()
         logger.warning(
             "Analytics click ingestion dropped event for url_id=%s: %s",
             snapshot.url_id,
             type(exc).__name__,
         )
         return False
+
+
+def _run_background_ingest(snapshot: ClickEventSnapshot) -> None:
+    try:
+        submit_click_snapshot(snapshot)
+    finally:
+        _release_pending_slot()
+
+
+def schedule_click_snapshot(background_tasks: BackgroundTasks, snapshot: ClickEventSnapshot) -> bool:
+    """
+    Queue asynchronous click ingestion inside Starlette BackgroundTasks with a
+    bounded in-process pending cap so sustained traffic spikes cannot exhaust RAM.
+    """
+    if not _try_reserve_pending_slot():
+        _record_enqueue(False)
+        ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="saturated_dropped").inc()
+        logger.warning("Analytics in-process background queue saturated; dropped click telemetry.")
+        return False
+    background_tasks.add_task(_run_background_ingest, snapshot)
+    return True
 
 
 def enqueue_click_event(request: Request, url_id: Optional[int]) -> bool:

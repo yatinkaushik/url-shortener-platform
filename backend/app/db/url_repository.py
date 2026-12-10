@@ -4,7 +4,7 @@ from typing import Optional, Tuple
 
 from psycopg import sql
 
-from app.db.connection import get_db_connection
+from app.db.connection import get_db_connection, observe_db_query
 
 _insert_tls = threading.local()
 
@@ -50,18 +50,19 @@ def insert_short_url(
 ) -> datetime:
     """Persist a new short URL mapping (anonymous or user-owned) and return created_at."""
     _insert_tls.last_url_id = None
-    with get_db_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO urls (short_code, original_url, expires_at, owner_id, title)
-                VALUES (%s, %s, %s, %s, %s)
-                RETURNING id, created_at;
-                """,
-                (short_code, original_url, expires_at, owner_id, title),
-            )
-            row = cursor.fetchone()
-            connection.commit()
+    with observe_db_query("primary", "insert_short_url"):
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO urls (short_code, original_url, expires_at, owner_id, title)
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id, created_at;
+                    """,
+                    (short_code, original_url, expires_at, owner_id, title),
+                )
+                row = cursor.fetchone()
+                connection.commit()
     _insert_tls.last_url_id = row[0]
     return row[1]
 
@@ -73,22 +74,23 @@ def get_url_by_short_code(
     Fetch id, original_url, expires_at, is_owned, and is_disabled for redirect resolution.
     Returns None if no matching short_code exists.
     """
-    with get_db_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT
-                    id,
-                    original_url,
-                    expires_at,
-                    (owner_id IS NOT NULL) AS is_owned,
-                    (deactivated_at IS NOT NULL OR deleted_at IS NOT NULL) AS is_disabled
-                FROM urls
-                WHERE short_code = %s;
-                """,
-                (short_code,),
-            )
-            row = cursor.fetchone()
+    with observe_db_query("primary", "get_url_by_short_code"):
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        original_url,
+                        expires_at,
+                        (owner_id IS NOT NULL) AS is_owned,
+                        (deactivated_at IS NOT NULL OR deleted_at IS NOT NULL) AS is_disabled
+                    FROM urls
+                    WHERE short_code = %s;
+                    """,
+                    (short_code,),
+                )
+                row = cursor.fetchone()
     if not row:
         return None
     return int(row[0]), row[1], row[2], bool(row[3]), bool(row[4])

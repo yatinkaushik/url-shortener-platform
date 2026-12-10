@@ -142,7 +142,16 @@ class Settings(BaseSettings):
     ANALYTICS_RETENTION_BATCH_SIZE: int = Field(default=1000, ge=50, le=10_000)
     ANALYTICS_PRUNE_INTERVAL_SECONDS: int = Field(default=3600, ge=60, le=86400)
     ANALYTICS_QUERY_TIMEOUT_MS: int = Field(default=3000, ge=250, le=30000)
+    ANALYTICS_MAX_CONCURRENT_QUERIES: int = Field(default=2, ge=1, le=16)
+    ANALYTICS_ADMISSION_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0.0, le=15.0)
     MAX_ANALYTICS_RANGE_DAYS: int = Field(default=90, ge=1, le=365)
+
+    # Phase 9: Observability & metrics
+    METRICS_ENABLED: bool = True
+    PROMETHEUS_MULTIPROC_DIR: Optional[str] = None
+    ANALYTICS_WORKER_METRICS_PORT: int = Field(default=9101, ge=1024, le=65535)
+    LOG_FORMAT: Literal["json", "text"] = "json"
+    LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     DEFAULT_CACHE_TTL_SECONDS: int = Field(default=7 * 24 * 60 * 60, ge=60)
     CACHE_NEGATIVE_TTL_SECONDS: int = Field(default=30, ge=1, le=3600)

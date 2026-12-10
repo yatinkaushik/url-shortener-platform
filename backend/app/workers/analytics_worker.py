@@ -1,28 +1,146 @@
 import argparse
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
 from pathlib import Path
 import signal
+import threading
 import time
 from typing import Iterable, Optional
 from uuid import UUID
 
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 import psycopg
 import redis
 
 from app.core.config import settings
-from app.core.logging import sanitize_log_value
+from app.core.logging import configure_logging, sanitize_log_value
 from app.db.analytics_repository import (
     insert_click_events_batch,
     prune_expired_click_events_before,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+configure_logging(
+    service_name="analytics_worker",
+    log_format=settings.LOG_FORMAT,
+    log_level=settings.LOG_LEVEL,
+)
 logger = logging.getLogger("url_shortener.worker")
 
 HEARTBEAT_FILE = Path("/tmp/analytics_worker.heartbeat")
 VALID_DEVICES = frozenset({"Desktop", "Mobile", "Tablet", "Bot", "Other"})
+
+worker_registry = CollectorRegistry()
+
+WORKER_EVENTS_PROCESSED_TOTAL = Counter(
+    "url_shortener_analytics_worker_events_processed_total",
+    "Click events handled by the analytics stream consumer by result.",
+    ["result"],
+    registry=worker_registry,
+)
+WORKER_BATCHES_TOTAL = Counter(
+    "url_shortener_analytics_worker_batches_total",
+    "Analytics worker PostgreSQL batch persistence attempts by outcome.",
+    ["outcome"],
+    registry=worker_registry,
+)
+WORKER_BATCH_DURATION_SECONDS = Histogram(
+    "url_shortener_analytics_worker_batch_duration_seconds",
+    "Duration of analytics worker DB batch writes in seconds.",
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0),
+    registry=worker_registry,
+)
+WORKER_RETRIES_TOTAL = Counter(
+    "url_shortener_analytics_worker_retries_total",
+    "Retries recorded by the analytics stream worker after transient DB errors.",
+    registry=worker_registry,
+)
+WORKER_PRUNED_ROWS_TOTAL = Counter(
+    "url_shortener_analytics_worker_pruned_rows_total",
+    "Expired click_events rows deleted by bounded retention pruning.",
+    registry=worker_registry,
+)
+WORKER_PRUNE_DURATION_SECONDS = Histogram(
+    "url_shortener_analytics_worker_prune_duration_seconds",
+    "Duration of retention pruning batches in seconds.",
+    buckets=(0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    registry=worker_registry,
+)
+WORKER_UP = Gauge(
+    "url_shortener_analytics_worker_up",
+    "1 when the analytics stream consumer loop is active.",
+    registry=worker_registry,
+)
+WORKER_LAST_HEARTBEAT_TS = Gauge(
+    "url_shortener_analytics_worker_last_heartbeat_timestamp_seconds",
+    "Unix timestamp of the latest analytics worker main-loop heartbeat.",
+    registry=worker_registry,
+)
+STREAM_LENGTH = Gauge(
+    "url_shortener_analytics_stream_length",
+    "Current entries retained in the primary analytics Redis Stream.",
+    registry=worker_registry,
+)
+STREAM_PENDING = Gauge(
+    "url_shortener_analytics_stream_pending_messages",
+    "Unacknowledged PEL entries in the analytics consumer group.",
+    registry=worker_registry,
+)
+STREAM_PENDING_OLDEST_AGE_SECONDS = Gauge(
+    "url_shortener_analytics_stream_pending_oldest_age_seconds",
+    "Idle age in seconds of the oldest unacknowledged message in the analytics PEL.",
+    registry=worker_registry,
+)
+STREAM_CONSUMER_LAG = Gauge(
+    "url_shortener_analytics_stream_consumer_lag",
+    "Consumer group lag reported by Redis XINFO GROUPS when available.",
+    registry=worker_registry,
+)
+DLQ_LENGTH = Gauge(
+    "url_shortener_analytics_dlq_length",
+    "Current entries in the analytics dead-letter stream.",
+    registry=worker_registry,
+)
+
+
+def start_worker_metrics_server(port: int) -> Optional[ThreadingHTTPServer]:
+    """Start an internal-only HTTP metrics endpoint for Prometheus scraping."""
+    if port <= 0:
+        return None
+
+    class _MetricsHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/metrics":
+                payload = generate_latest(worker_registry)
+                self.send_response(200)
+                self.send_header("Content-Type", CONTENT_TYPE_LATEST)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            elif self.path in {"/health", "/live"}:
+                body = b'{"status":"healthy"}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    class _ReusableHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    server = _ReusableHTTPServer(("0.0.0.0", port), _MetricsHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, name="worker-metrics-http", daemon=True)
+    thread.start()
+    logger.info("Analytics worker metrics HTTP server listening on 0.0.0.0:%d/metrics", port)
+    return server
 
 
 def parse_stream_event(fields: dict[str, str]) -> dict:
@@ -83,10 +201,12 @@ class AnalyticsWorker:
         db_conninfo: Optional[str] = None,
         analytics_redis_url: Optional[str] = None,
         consumer_name: Optional[str] = None,
+        metrics_port: int = 0,
     ) -> None:
         self.db_conninfo = db_conninfo or settings.database_conninfo
         self.redis_url = analytics_redis_url or settings.effective_analytics_redis_url
         self.consumer_name = consumer_name or f"worker-{os.getpid()}"
+        self.metrics_port = metrics_port
         self.stream_name = settings.ANALYTICS_STREAM_NAME
         self.dlq_name = settings.ANALYTICS_DLQ_STREAM_NAME
         self.group_name = settings.ANALYTICS_CONSUMER_GROUP
@@ -96,6 +216,8 @@ class AnalyticsWorker:
         self._retry_counts: dict[str, int] = {}
         self._last_prune_ts = 0.0
         self._last_reclaim_ts = 0.0
+        self._last_metrics_refresh_ts = 0.0
+        self._metrics_server: Optional[ThreadingHTTPServer] = None
         self.stop_requested = False
 
         self.redis_conn = redis.Redis.from_url(
@@ -157,12 +279,14 @@ class AnalyticsWorker:
                 valid_items.append((msg_id, fields, parsed))
             except Exception as exc:
                 logger.warning("Dropping malformed stream entry %s to DLQ: %s", msg_id, type(exc).__name__)
+                WORKER_EVENTS_PROCESSED_TOTAL.labels(result="malformed").inc()
                 self._send_to_dlq(msg_id, fields, f"malformed:{type(exc).__name__}")
 
         if not valid_items:
             return 0
 
         conn = self._ensure_db()
+        batch_start = time.perf_counter()
         try:
             insert_click_events_batch(conn, [item[2] for item in valid_items])
             conn.commit()
@@ -170,9 +294,13 @@ class AnalyticsWorker:
             self.redis_conn.xack(self.stream_name, self.group_name, *acked_ids)
             for mid in acked_ids:
                 self._retry_counts.pop(mid, None)
+            WORKER_BATCHES_TOTAL.labels(outcome="committed").inc()
+            WORKER_EVENTS_PROCESSED_TOTAL.labels(result="persisted").inc(len(acked_ids))
+            WORKER_BATCH_DURATION_SECONDS.observe(max(0.0, time.perf_counter() - batch_start))
             return len(acked_ids)
         except psycopg.IntegrityError as exc:
             conn.rollback()
+            WORKER_BATCHES_TOTAL.labels(outcome="row_isolated").inc()
             logger.warning("Batch integrity error (%s); isolating row-by-row", type(exc).__name__)
             committed = 0
             for msg_id, fields, parsed in valid_items:
@@ -182,11 +310,16 @@ class AnalyticsWorker:
                     self.redis_conn.xack(self.stream_name, self.group_name, msg_id)
                     self._retry_counts.pop(msg_id, None)
                     committed += 1
+                    WORKER_EVENTS_PROCESSED_TOTAL.labels(result="persisted").inc()
                 except psycopg.IntegrityError as row_exc:
                     conn.rollback()
+                    WORKER_EVENTS_PROCESSED_TOTAL.labels(result="integrity_dlq").inc()
                     self._send_to_dlq(msg_id, fields, f"integrity:{type(row_exc).__name__}")
+            WORKER_BATCH_DURATION_SECONDS.observe(max(0.0, time.perf_counter() - batch_start))
             return committed
         except psycopg.Error as exc:
+            WORKER_BATCHES_TOTAL.labels(outcome="pg_error").inc()
+            WORKER_BATCH_DURATION_SECONDS.observe(max(0.0, time.perf_counter() - batch_start))
             try:
                 conn.rollback()
             except Exception:
@@ -195,8 +328,10 @@ class AnalyticsWorker:
             for msg_id, fields, _parsed in valid_items:
                 attempts = self._retry_counts.get(msg_id, 0) + 1
                 self._retry_counts[msg_id] = attempts
+                WORKER_RETRIES_TOTAL.inc()
                 if attempts >= self.max_retries:
                     logger.error("Exceeded max retries (%d) for %s; moving to DLQ", self.max_retries, msg_id)
+                    WORKER_EVENTS_PROCESSED_TOTAL.labels(result="max_retries_dlq").inc()
                     self._send_to_dlq(msg_id, fields, f"max_retries:{type(exc).__name__}")
             return 0
 
@@ -244,6 +379,7 @@ class AnalyticsWorker:
             return 0
         self._last_prune_ts = now
         cutoff = datetime.now(timezone.utc) - timedelta(days=settings.ANALYTICS_RETENTION_DAYS)
+        prune_start = time.monotonic()
         try:
             conn = self._ensure_db()
             deleted = prune_expired_click_events_before(
@@ -251,7 +387,9 @@ class AnalyticsWorker:
                 cutoff_utc=cutoff,
                 batch_size=settings.ANALYTICS_RETENTION_BATCH_SIZE,
             )
+            WORKER_PRUNE_DURATION_SECONDS.observe(max(0.0, time.monotonic() - prune_start))
             if deleted:
+                WORKER_PRUNED_ROWS_TOTAL.inc(deleted)
                 logger.info(
                     "Pruned %d click_events older than %d days.",
                     deleted,
@@ -262,7 +400,67 @@ class AnalyticsWorker:
             logger.warning("Retention pruning error: %s", type(exc).__name__)
             return 0
 
+    def refresh_backlog_metrics(self, *, force: bool = False) -> None:
+        """Sample Redis Stream length, PEL pending count, oldest idle age, lag, and DLQ size."""
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_metrics_refresh_ts) < 2.0:
+            return
+        self._last_metrics_refresh_ts = now_mono
+        try:
+            STREAM_LENGTH.set(int(self.redis_conn.xlen(self.stream_name)))
+        except Exception:
+            pass
+        try:
+            DLQ_LENGTH.set(int(self.redis_conn.xlen(self.dlq_name)))
+        except Exception:
+            pass
+        pending_count = 0
+        try:
+            summary = self.redis_conn.xpending(self.stream_name, self.group_name)
+            if isinstance(summary, dict):
+                pending_count = int(summary.get("pending") or 0)
+            elif isinstance(summary, (list, tuple)) and summary:
+                pending_count = int(summary[0] or 0)
+            STREAM_PENDING.set(pending_count)
+            if pending_count > 0:
+                oldest = self.redis_conn.xpending_range(
+                    self.stream_name, self.group_name, min="-", max="+", count=1
+                )
+                if oldest:
+                    first = oldest[0]
+                    idle_ms = (
+                        first.get("time_since_delivered", 0)
+                        if isinstance(first, dict)
+                        else (first[2] if len(first) > 2 else 0)
+                    )
+                    STREAM_PENDING_OLDEST_AGE_SECONDS.set(max(0.0, float(idle_ms) / 1000.0))
+                else:
+                    STREAM_PENDING_OLDEST_AGE_SECONDS.set(0.0)
+            else:
+                STREAM_PENDING_OLDEST_AGE_SECONDS.set(0.0)
+        except Exception:
+            pass
+        try:
+            groups = self.redis_conn.xinfo_groups(self.stream_name)
+            lag_val = 0
+            for grp in groups or []:
+                if isinstance(grp, dict) and grp.get("name") == self.group_name:
+                    raw_lag = grp.get("lag")
+                    lag_val = int(raw_lag) if raw_lag is not None else pending_count
+                    break
+            STREAM_CONSUMER_LAG.set(max(0, lag_val))
+        except Exception:
+            STREAM_CONSUMER_LAG.set(max(0, pending_count))
+
     def close(self) -> None:
+        WORKER_UP.set(0)
+        if self._metrics_server is not None:
+            try:
+                self._metrics_server.shutdown()
+                self._metrics_server.server_close()
+            except Exception:
+                pass
+            self._metrics_server = None
         try:
             if self.db_conn is not None and not self.db_conn.closed:
                 self.db_conn.close()
@@ -275,6 +473,10 @@ class AnalyticsWorker:
 
     def run_forever(self) -> None:
         logger.info("Analytics worker %s starting...", self.consumer_name)
+        if settings.METRICS_ENABLED and self.metrics_port > 0 and self._metrics_server is None:
+            self._metrics_server = start_worker_metrics_server(self.metrics_port)
+        WORKER_UP.set(1)
+        WORKER_LAST_HEARTBEAT_TS.set(time.time())
         while not self.stop_requested:
             try:
                 self.ensure_group()
@@ -282,6 +484,7 @@ class AnalyticsWorker:
             except Exception as exc:
                 logger.warning("Waiting for analytics Redis/group init: %s", type(exc).__name__)
                 _touch_heartbeat()
+                WORKER_LAST_HEARTBEAT_TS.set(time.time())
                 time.sleep(2.0)
 
         reclaim_interval_s = max(2.0, self.claim_idle_ms / 2000.0)
@@ -299,7 +502,9 @@ class AnalyticsWorker:
                 burst_rounds += 1
 
             self.maybe_prune_retention()
+            self.refresh_backlog_metrics()
             _touch_heartbeat()
+            WORKER_LAST_HEARTBEAT_TS.set(time.time())
 
         logger.info("Analytics worker %s shutting down cleanly.", self.consumer_name)
         self.close()
@@ -312,6 +517,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     worker = AnalyticsWorker()
+    worker.metrics_port = settings.ANALYTICS_WORKER_METRICS_PORT
 
     def _handle_sig(_signum, _frame):
         worker.stop_requested = True
