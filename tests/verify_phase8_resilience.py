@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -30,7 +31,7 @@ COMPOSE_ARGS = [
     "-f",
     "tests/docker-compose.bench.yml",
 ]
-DEFAULT_MANIFEST = str(Path(os.environ.get("TEMP", ".")) / "urlshortener_phase8_manifest.json")
+DEFAULT_MANIFEST = str(Path(tempfile.gettempdir()) / "urlshortener_phase8_manifest.json")
 
 
 def wait_for_gateway(expect_status: int = 200, timeout_s: float = 30.0) -> float:

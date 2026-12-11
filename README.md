@@ -1,171 +1,158 @@
 # URL Shortener
 
-A containerized URL shortening service built with FastAPI, React + Vite, PostgreSQL 17, Redis 7, and an Nginx reverse-proxy gateway.
+A security-hardened, observable, containerized URL shortening platform built with **FastAPI**, **React 19 + Vite**, **PostgreSQL 17**, **triple-isolated Redis 7**, **Nginx**, **Prometheus**, and **Grafana**.
 
-See [SECURITY.md](SECURITY.md) for the STRIDE threat model, trust boundaries, and residual risks.
+---
+
+## Screenshots
+
+| Public Shortener & QR Result (Light) | Public Shortener (Dark Theme) |
+|---|---|
+| ![Public Landing Light](docs/screenshots/landing-light.png) | ![Public Landing Dark](docs/screenshots/landing-dark.png) |
+
+| Personal Links Dashboard | Click Analytics Overview |
+|---|---|
+| ![Authenticated Dashboard](docs/screenshots/dashboard-light.png) | ![Analytics Overview](docs/screenshots/analytics.png) |
+
+---
+
+## Features
+
+- **Guest & Account Link Shortening:** Cryptographically random 7-character Base62 codes or validated custom aliases (`3–32` chars, case-sensitive, reserved-namespace protection, `409` on collision, optional `1–525600` min expiration).
+- **Client-Side QR Codes & Local Guest History:** Offline PNG & sanitized SVG QR generation (`qrcode`, zero external APIs) plus opt-out `localStorage` guest history (`100`-entry cap, formula-safe CSV/JSON exports).
+- **First-Party Accounts & Link Lifecycle:** Argon2id password hashing (`12–128` chars, constant-work dummy verification), opaque SHA-256 `HttpOnly` sessions, session-bound CSRF tokens, searchable/filterable link management, deactivation, and permanent soft deletion (aliases never reused).
+- **Privacy-Conscious Asynchronous Click Analytics:** Bounded `BackgroundTasks` -> `redis-analytics` Streams -> dedicated consumer worker (`XAUTOCLAIM` recovery, DLQ isolation, `ON CONFLICT DO NOTHING`, retention pruning) using daily UTC-rotated HMAC visitor digests (zero raw IPs stored).
+- **Modern Accessible SaaS UI:** Light / Dark / System theme support without inline `<script>` or `style={}` tags under strict CSP (`script-src 'self'`, `style-src 'self'`), responsive desktop `DataTable` & mobile card views, `axe-core` WCAG AA verified.
+- **Production-Style Observability (`--profile monitoring`):** Multiprocess Prometheus metrics across 2 Uvicorn workers, worker stream/lag exporter (`:9101`), `postgres-exporter` (`pg_monitor` role only), multi-target `redis-exporter`, 5 Grafana dashboards, 22 alert/recording rules, SLOs, and 16 operational runbooks.
+
+---
+
+## Technology Stack
+
+| Layer | Technology |
+|---|---|
+| **Edge Gateway** | `nginx:alpine` (non-root `101:101`, `worker_processes 2`, dynamic Docker DNS `resolve`, `keepalive`, `gzip`, `limit_req`, strict CSP, JSON logs) |
+| **Backend API & Worker** | Python `3.14-slim`, FastAPI, Uvicorn (`2` workers), `psycopg` 3 + `psycopg_pool`, `argon2-cffi`, `pydantic-settings`, `ua-parser`, `prometheus-client` |
+| **Database** | `postgres:17-alpine` with advisory-locked SHA-256 SQL migrations (`0001`–`0006`) and 4 least-privilege DB roles (`urladmin`, `shortener_app`, `shortener_worker`, `shortener_monitor`) |
+| **Caching & Streaming** | Triple `redis:7-alpine`: `redis` (`allkeys-lru`), `redis-ratelimit` (`noeviction`, Lua fixed-window), `redis-analytics` (AOF, `noeviction`, Streams) |
+| **Frontend** | React `19`, Vite `8`, `lucide-react`, `qrcode`, native accessible SVG charts & UI primitives |
+| **Observability** | Prometheus `v3.2.1`, Grafana `11.5.2`, `postgres-exporter` `v0.17.1`, `redis_exporter` `v1.69.0-alpine` |
+
+---
 
 ## Architecture Overview
 
-- **Nginx Gateway (`nginx`)**: Non-root (`101:101`, `worker_processes 2`, read-only FS) edge proxy bound to `127.0.0.1:${GATEWAY_PORT:-8081}`. Uses dynamic DNS-resolved `upstream` pools with HTTP/1.1 `keepalive` (`resolve valid=5s`), gateway `gzip` compression, immutable caching on `/assets/` (`max-age=31536000, immutable`), overwrites `X-Real-IP` and `X-Forwarded-For` with `$remote_addr`, passes `$request_id` (`X-Request-ID`) cleanly, emits sanitized JSON stdout logs (omitting raw IP and query parameters), explicitly blocks `/metrics` and `/internal/` (`404`), enforces gateway `limit_req` (`15r/m` shorten, `30r/m` auth mutations, `180r/m` redirect, `429`), `16k` body limit, timeouts, `^~` prefix / reserved-namespace routing before custom-alias regex, and security headers.
-- **Migrator (`migrator`)**: One-shot non-root (`10001:10001`, read-only FS) container running `python -m app.db.migrate up` using `MIGRATION_DATABASE_URL` (`urladmin`) and provisioning least-privilege roles (`shortener_app` for API, `shortener_worker` for analytics ingestion/pruning, and `shortener_monitor` with `pg_monitor` only).
-- **Backend (`backend`)**: Non-root (`10001:10001`, read-only FS) FastAPI + multi-worker Uvicorn (`UVICORN_WORKERS=2`, `--timeout-keep-alive 30`) service running strictly with `shortener_app` runtime DB credentials, isolated primary vs bounded analytics PostgreSQL connection pools (`DB_POOL_MAX_SIZE=12`, `ANALYTICS_DB_POOL_MAX_SIZE=4`), bounded analytics concurrency admission (`ANALYTICS_MAX_CONCURRENT_QUERIES=2`), cached proxy CIDR & User-Agent parsing, striped single-flight cache-miss coalescing, a `2s` fail-open cache circuit breaker, bounded in-process `BackgroundTasks` stream ingestion (`2000` pending cap), multiprocess Prometheus `/metrics` (`PROMETHEUS_MULTIPROC_DIR`), and sanitized structured JSON logging (`X-Request-ID`).
-  - `app/api/`: Route handlers (`health.py`, `redirect.py`, `v1/urls.py`, `v1/auth.py`, `v1/links.py`, `v1/analytics.py`).
-  - `app/core/`: Validated `Settings` (`config.py`), Argon2id & session/CSRF crypto (`security.py`), auth/CSRF dependencies (`dependencies.py`), destination URL safety validator (`url_validator.py`), custom alias & reserved-namespace validator (`alias_validator.py`), privacy-conscious analytics pseudonymization & referrer/UA parser (`analytics_parser.py`), trusted-proxy atomic Redis Lua rate limiter (`rate_limiter.py`), domain exceptions (`exceptions.py`), and sanitized logging (`logging.py`).
-  - `app/db/`: Connection pool & triple Redis clients (`connection.py`), versioned SQL migration runner (`migrate.py`), PostgreSQL URL, auth/session, and analytics repositories (`url_repository.py`, `auth_repository.py`, `analytics_repository.py`).
-  - `app/schemas/` & `app/services/`: Request/response models (`url.py`, `auth.py`, `analytics.py`), business logic (`shortener.py`, `auth.py`, `analytics_ingest.py`, `analytics_query.py`), and positive + bounded negative caching (`cache.py`).
-- **Analytics Worker (`analytics-worker`)**: Non-root (`10001:10001`, read-only FS) asynchronous background consumer (`app/workers/analytics_worker.py`) connecting strictly as `shortener_worker` (`SELECT, INSERT, DELETE` on `click_events` only; zero access to `users`, `user_sessions`, or `urls`). Consumes `analytics:clicks` from `redis-analytics` in idempotent batches (`ON CONFLICT (event_id) DO NOTHING`), recovers crashed consumer entries (`XAUTOCLAIM`), routes poisoned messages to a bounded DLQ (`analytics:clicks:dlq`), and prunes events older than `ANALYTICS_RETENTION_DAYS` (supports `--once` and `--prune-only`).
-- **Frontend (`frontend`)**: Non-root (`101:101`, read-only FS) React 19 + Vite 8 SaaS SPA (`src/api/`, `src/components/`, `src/components/ui/`, `src/context/`, `src/hooks/`, `src/styles/`, `src/utils/`) supporting anonymous shortening, Light/Dark/System themes (`data-theme` + `prefers-color-scheme` + `localStorage` persistence with zero inline scripts or `[style]` attributes), collapsible authenticated workspace shell (`/dashboard`, `/links`, `/analytics`, `/analytics/:shortCode`, `/account`, `/settings`), responsive desktop `DataTable` + mobile card layout, accessible focus-trapped dialogs (`Dialog`, `ConfirmationDialog`), optional custom aliases (`3–32` chars), preset & custom expiration (`1–525600` min), client-side lazy-loaded QR generation/modal/downloads (PNG & sanitized SVG), interactive SVG analytics charts, formula-safe CSV/JSON exports, Web Share / clipboard sharing, and browser-local `localStorage` link history (`100`-entry cap, search filter, privacy opt-out, separate from account-owned links).
-- **PostgreSQL 17 (`postgres`), Cache Redis (`redis`), Rate-Limit Redis (`redis-ratelimit`), & Analytics Redis (`redis-analytics`)**: Isolated on `shortener_network` (no host ports). URL cache Redis uses `--maxmemory 128mb --maxmemory-policy allkeys-lru`; rate-limit Redis uses `--maxmemory 64mb --maxmemory-policy noeviction`; analytics stream Redis uses `--maxmemory 64mb --maxmemory-policy noeviction` with AOF persistence (`analytics_redis_data`) and capped `MAXLEN ~ 50000` streams so neither cache churn nor rate-limit pressure disrupts click buffering or redirect availability.
-- **Observability Stack (`--profile monitoring`)**: Optional Compose profile (`prometheus` v3.2.1 on `127.0.0.1:9090` with 15d/512MB retention, `grafana` 11.5.2 on `127.0.0.1:3000` with 5 provisioned dashboards `A–E` and mandatory auth, `postgres-exporter` v0.17.1 using `shortener_monitor`, and multi-target `redis-exporter` v1.69.0). Core services run with zero dependency on monitoring, zero Docker socket mounts, and zero privileged containers. See [docs/SLO.md](docs/SLO.md) and [docs/runbooks/README.md](docs/runbooks/README.md).
-
-## Directory Structure
-
-```text
-.
-├── .env.example
-├── .gitignore
-├── SECURITY.md
-├── docker-compose.yml
-├── backend/
-│   ├── Dockerfile              # Multi-target: `runtime` (non-root 10001) and `test`
-│   ├── pyproject.toml
-│   ├── requirements.txt        # Pinned production runtime dependencies
-│   ├── requirements-dev.txt    # Pinned test, coverage, and pip-audit tools
-│   ├── migrations/
-│   │   ├── 0001_initial_schema.sql
-│   │   ├── 0002_optimize_indexes_and_constraints.sql
-│   │   ├── 0003_support_custom_aliases.sql
-│   │   ├── 0004_auth_sessions_and_link_ownership.sql
-│   │   ├── 0005_click_analytics_events.sql
-│   │   └── 0006_performance_indexes.sql
-│   ├── app/
-│   │   ├── main.py
-│   │   ├── api/
-│   │   ├── core/
-│   │   ├── db/
-│   │   ├── schemas/
-│   │   ├── services/
-│   │   └── workers/
-│   └── tests/                  # Unit, migration, API, and security regression tests
-├── frontend/
-│   ├── Dockerfile
-│   ├── nginx.conf
-│   ├── package.json
-│   ├── package-lock.json
-│   └── src/
-│       ├── api/
-│       ├── components/
-│       │   └── ui/             # Reusable accessible SaaS primitives & dialogs
-│       ├── context/            # AuthContext & ThemeContext (Light/Dark/System)
-│       ├── hooks/
-│       ├── styles/             # Semantic CSS tokens & component stylesheets
-│       ├── test/
-│       └── utils/
-├── nginx/
-│   └── nginx.conf
-└── tests/                      # Full-stack isolated compose + E2E verification scripts
+```mermaid
+flowchart LR
+    Client["Client"] -->|"127.0.0.1:8081"| Nginx["Nginx Gateway"]
+    Nginx -->|"/assets & SPA"| Frontend["React + Vite Container"]
+    Nginx -->|"/api/* & /{code}"| Backend["FastAPI x2 Workers (shortener_app)"]
+    Backend --> PG["PostgreSQL 17"]
+    Backend --> RCache["Redis Cache (LRU)"]
+    Backend --> RRate["Redis Rate Limit (Lua)"]
+    Backend -.->|"BackgroundTasks XADD"| RStream["Redis Analytics Stream"]
+    RStream --> Worker["analytics-worker (shortener_worker)"]
+    Worker --> PG
+    Prom["Prometheus (--profile monitoring)"] --> Backend
+    Prom --> Worker
+    Prom --> Exporters["postgres-exporter & redis-exporter"]
+    Grafana["Grafana (--profile monitoring)"] --> Prom
 ```
 
-## Environment Configuration
+For detailed container topology, PostgreSQL schema, triple-Redis isolation rationale, and all 9 sequence diagrams, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [Architecture Decision Records](docs/adr/README.md).
 
-Copy `.env.example` to `.env` and update credentials before starting:
+---
 
-```bash
-cp .env.example .env
-```
-
-Key settings (all documented in `.env.example`):
-- **Separated Database Roles:**
-  - `POSTGRES_USER` / `POSTGRES_PASSWORD` / `MIGRATION_DATABASE_URL`: Administrative/migration role (`urladmin`) used only by `postgres` and the one-shot `migrator` container.
-  - `APP_DB_USER` / `APP_DB_PASSWORD` / `DATABASE_URL`: Least-privilege non-superuser role (`shortener_app`) with `SELECT, INSERT` and column-scoped `UPDATE` on `urls`, `SELECT, INSERT` and column-scoped `UPDATE` on `users`, session lifecycle grants on `user_sessions`, `SELECT` on `click_events` & `schema_migrations`, and sequence usage grants (`DELETE` prohibited on `urls`, `users`, and `click_events`).
-  - `WORKER_DB_USER` / `WORKER_DB_PASSWORD` / `WORKER_DATABASE_URL`: Dedicated least-privilege role (`shortener_worker`) with `SELECT, INSERT, DELETE` on `click_events` and sequence usage on `click_events_id_seq` only (zero access to `users`, `user_sessions`, `urls`, or `schema_migrations`).
-  - `MONITOR_DB_USER` / `MONITOR_DB_PASSWORD`: Dedicated `pg_monitor` role (`shortener_monitor`) used solely by `postgres-exporter` with zero table privileges on application data.
-- **Observability & Admission Control:** `METRICS_ENABLED` (`true`), `LOG_FORMAT` (`json`), `LOG_LEVEL` (`INFO`), `ANALYTICS_MAX_CONCURRENT_QUERIES` (`2`), `ANALYTICS_ADMISSION_TIMEOUT_SECONDS` (`2.0`), `ANALYTICS_WORKER_METRICS_PORT` (`9101`), `PROMETHEUS_PORT` (`9090`), `GRAFANA_PORT` (`3000`), `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`.
-- **Triple Redis & Trusted Proxy Rate Limiting:** `REDIS_URL` (`redis`, URL cache), `RATE_LIMIT_REDIS_URL` (`redis-ratelimit`, non-evicting counters), `ANALYTICS_REDIS_URL` (`redis-analytics`, Redis Stream click buffering), `TRUSTED_PROXY_CIDRS`, shorten/redirect/auth/link/analytics limits (`fail_closed=True` on shortening, auth, link management, and analytics endpoints; fail-open on analytics ingest during redirects).
-- **Privacy-Conscious Click Analytics:** `ANALYTICS_ENABLED` (`true`), `ANALYTICS_HMAC_SECRET` (must differ from `CSRF_SECRET_KEY` and be >=32 chars in `production`), `ANALYTICS_INGEST_TIMEOUT_SECONDS` (`0.35`), `ANALYTICS_STREAM_MAXLEN` (`50000`), `ANALYTICS_BATCH_SIZE` (`500`), `ANALYTICS_RETENTION_DAYS` (`90`), `ANALYTICS_QUERY_TIMEOUT_MS` (`3000`), `ANALYTICS_QUERY_WORK_MEM_MB` (`32`), `ANALYTICS_DB_POOL_MAX_SIZE` (`4`), `MAX_ANALYTICS_RANGE_DAYS` (`90`), `RATE_LIMIT_ANALYTICS_LIMIT` (`60` / `60s`). Unique visitor estimates use daily UTC-rotated HMAC-SHA256 digests (`v1:{YYYY-MM-DD}:{ip}`); raw IPs, full UAs, query-bearing referrers, and auth cookies are never persisted. Single-CTE PostgreSQL aggregations keep redirect pools isolated cleanly.
-- **Authentication, Sessions & CSRF (`local_dev` mode):** `CSRF_SECRET_KEY` (must be >=32 chars in `production`), `SESSION_IDLE_TTL_SECONDS`, `SESSION_ABSOLUTE_TTL_SECONDS`, `COOKIE_SECURE` (required `true` in production; HTTP exception on localhost development only). Notice local-dev mode validates email syntax only and does not verify email ownership or provide self-service password recovery until an external email delivery service is configured.
-- **Destination Safety & Cache:** `MAX_DESTINATION_URL_LENGTH` (`2048`), `ALLOW_LOCAL_DESTINATION_URLS` (`false` default), `CACHE_NEGATIVE_TTL_SECONDS` (`30`), `DEFAULT_CACHE_TTL_SECONDS` (`604800`).
-- **Docs & CORS:** `CORS_ORIGINS` (no wildcard `*`), `CORS_ALLOW_CREDENTIALS` (`false`), `ENABLE_API_DOCS` (disabled automatically when `APP_ENV=production` unless overridden).
-
-## Local Startup Commands
+## Quick Start
 
 ```bash
-# Build, run migrations + role provisioning, and start core services (monitoring disabled)
+# 1. Generate cryptographically random local secrets in .env (never overwrites existing .env)
+python scripts/init_env.py
+
+# 2. Build, run migrations + role provisioning, and start core services (8 containers)
 docker compose up -d --build --wait
 
-# Optional: start lightweight observability profile (127.0.0.1:9090 & 127.0.0.1:3000)
+# 3. Optional: enable lightweight Prometheus + Grafana monitoring (~115 MiB total RSS)
 docker compose --profile monitoring up -d --wait
 
-# Validate Prometheus config & alert rules
-docker run --rm --entrypoint /bin/promtool -v "${PWD}/infrastructure/monitoring/prometheus:/etc/prometheus:ro" -v "${PWD}/tests/prometheus:/tests:ro" prom/prometheus:v3.2.1 test rules /tests/alerts.test.yml
-
-# Check container status and port bindings
-docker compose ps
-
-# Access primary endpoints
-# Web UI:       http://localhost:8081  (/login, /register, /dashboard, /links, /analytics, /account, /settings)
-# Health/Ready: http://localhost:8081/health (or /ready)
-# Liveness:     http://localhost:8081/live
-# Shorten API:  POST http://localhost:8081/api/v1/shorten
-# Auth API:     /api/v1/auth/{csrf,me,register,login,logout,change-password,sessions}
-# Links API:    /api/v1/links (GET list, GET/PATCH/DELETE /{short_code})
-# Analytics:    /api/v1/analytics/{overview,links/{short_code},export}
-# Prune CLI:    docker compose exec analytics-worker python -m app.workers.analytics_worker --prune-only
-
-# Stop containers while preserving PostgreSQL & Redis volumes
+# Safe stop (preserves PostgreSQL and Redis volumes — NEVER use `down -v` on primary data)
 docker compose stop
 ```
 
-> **Warning:** Never run `docker compose down -v` unless you intend to permanently wipe PostgreSQL and Redis data.
+### Local Service URLs
 
-## Database Migration & Role Provisioning Workflow
+| Service | Loopback URL | Notes |
+|---|---|---|
+| **Web UI & API Gateway** | `http://127.0.0.1:8081` (or `http://localhost:8081`) | Public `/metrics` blocked (`404`); docs enabled only when `APP_ENV=development` |
+| **Grafana** *(monitoring profile)* | `http://127.0.0.1:3000` | Auth enabled (`GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` in `.env`) |
+| **Prometheus** *(monitoring profile)* | `http://127.0.0.1:9090` | Bound strictly to loopback; 15d / 512MB TSDB retention |
 
-- **Automatic execution:** `docker compose up` runs `migrator` (`python -m app.db.migrate up`) before `backend` starts, applying pending SQL migrations and syncing `shortener_app` least-privilege grants.
-- **Inspect status (using migration credentials):**
-  ```bash
-  docker compose run --rm migrator python -m app.db.migrate status
-  ```
-- **Rotate runtime password:** Update `APP_DB_PASSWORD` and `DATABASE_URL` in `.env`, run `docker compose up -d migrator` (which updates the role password via `ALTER ROLE`), then recreate `backend`.
+---
 
-## Testing Workflow
+## Security & Analytics Architecture
 
-Integration tests refuse to run against the primary `urlshortener` database (`backend/tests/conftest.py`).
+- **Defense in Depth:** Nginx overwrites incoming forwarding headers (`TRUSTED_PROXY_CIDRS`), enforces `limit_req` + `16k` body limits + strict CSP (`script-src 'self'`, `style-src 'self'`, `frame-ancestors 'none'`). Runtime containers run as non-root users (`10001:10001` / `101:101`) with `read_only: true` and `cap_drop: ["ALL"]`.
+- **Database Role Separation:** `urladmin` runs DDL only inside one-shot `migrator`; `backend` (`shortener_app`) lacks `DELETE` on `urls`/`users`/`click_events` and cannot update `short_code` or `owner_id`; `analytics-worker` (`shortener_worker`) accesses only `click_events`; `postgres-exporter` (`shortener_monitor`) holds `pg_monitor` only with zero table access. See [SECURITY.md](SECURITY.md).
+- **Analytics Isolation:** Click ingestion fails open (`0.35s` timeout) so Redis outages never block `302` redirects. Reporting queries run on dedicated bounded `analytics_db_pool` (`max_size=4`, `statement_timeout=3000ms`) gated by per-worker concurrency admission (`ANALYTICS_MAX_CONCURRENT_QUERIES=2`) returning clean `503 Retry-After: 2` under bursts.
 
-1. **Start isolated test stack (`tests/docker-compose.test.yml`, port `18080`):**
-   ```bash
-   docker compose -p url-shortener-test -f tests/docker-compose.test.yml up -d --build --wait
-   ```
-2. **Run unit, migration, API, and security regression tests with coverage:**
-   ```bash
-   docker exec url-shortener-test-backend-1 pytest -v --cov=app --cov-report=term-missing
-   ```
-3. **Run dependency audit, isolated API, and Playwright browser verification:**
-   ```bash
-   docker exec url-shortener-test-backend-1 pip-audit -r requirements.txt
-   docker exec url-shortener-test-backend-1 pip-audit -r requirements-dev.txt
-   python tests/verify_browser.py
-   python tests/verify_isolated_api.py
-   ```
-4. **Isolated Phase 8 benchmarks, load tests, resilience, and Lighthouse (`tests/docker-compose.bench.yml`, never against `:8081`):**
-   ```bash
-   docker compose -p url-shortener-bench -f tests/docker-compose.test.yml -f tests/docker-compose.bench.yml up -d --build --wait
-   python tests/generate_synthetic_data.py --project url-shortener-bench --urls 10000 --events 100000 --reset
-   python tests/benchmark_phase8.py --project url-shortener-bench --tag run --out-dir "$env:TEMP/phase8_bench"
-   python tests/verify_phase8_resilience.py --out "$env:TEMP/phase8_bench/resilience.json"
-   python tests/run_lighthouse_phase8.py --url "http://127.0.0.1:18080/" --runs 3 --out-dir "$env:TEMP/phase8_bench/lh"
-   docker compose -p url-shortener-bench -f tests/docker-compose.test.yml -f tests/docker-compose.bench.yml down -v
-   ```
-5. **Frontend Vitest suite, lint, build, and audit:**
-   ```bash
-   cd frontend && npm ci && npm test && npm run lint && npm run build && npm audit
-   ```
-5. **Tear down isolated test resources:**
-   ```bash
-   docker compose -p url-shortener-test -f tests/docker-compose.test.yml down -v
-   ```
+---
 
-## Known Limitations
+## Performance & Monitoring
 
-- Syntactic URL validation cannot detect private DNS hostnames, DNS rebinding, or external phishing sites (see [SECURITY.md](SECURITY.md)).
-- Localhost runs in `local_dev` HTTP mode (`8081`) without HSTS or outbound email delivery; public deployment requires HTTPS termination, HSTS, `COOKIE_SECURE=true`, unique `CSRF_SECRET_KEY` and `ANALYTICS_HMAC_SECRET`, email ownership verification, self-service password recovery, and Redis authentication (`--requirepass`).
-- Unique visitor counts in analytics are upper-bound estimates partitioned by UTC day (`daily_rotated_hmac_upper_bound`) rather than cross-day tracking; scheduled expired-link cleanup and multi-region/external geo enrichment remain out of scope.
+Measured against an isolated **10k-URL / 100k-click-event** benchmark stack (`url-shortener-bench`, Windows WSL2 host — never `:8081`):
+- **Cached Anonymous Redirect (`c=1` keepalive):** **`5.48 ms` p50 / `9.49 ms` p95 (`157.97 rps`)**; peak **`272.52 rps`** at `c=5`.
+- **Analytics Overview 30d (`100k` events):** Reduced `-74.2%` from `1,581.89 ms` to **`407.57 ms` p50** (`19.08 ms` single-link p50).
+- **Analytics Worker Sustained Drain:** **`1,285.3 events/sec`** (`0` duplicates).
+- **Lighthouse (`12.6.0`):** Desktop **`100 / 100 / 100 / 100`**, Mobile **`99 / 100 / 100 / 100`** (`Perf / A11y / Best Practices / SEO`).
+
+| Grafana System Overview (`A`) | Grafana Analytics Pipeline (`D`) | Prometheus Scrape Targets (`7/7 UP`) |
+|---|---|---|
+| ![Grafana System Overview](docs/screenshots/grafana-overview.png) | ![Grafana Analytics Pipeline](docs/screenshots/grafana-analytics.png) | ![Prometheus Scrape Targets](docs/screenshots/prometheus-targets.png) |
+
+---
+
+## Testing & Verification
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for isolated test, synthetic benchmark, backup/restore, and GitHub Actions CI workflows ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+
+---
+
+## Repository Structure
+
+```text
+.
+├── .github/                  # GitHub Actions CI workflow, PR & issue templates
+├── backend/                  # FastAPI API, workers, SQL migrations (0001..0006), pytest suite
+├── docs/
+│   ├── ARCHITECTURE.md       # System diagrams, component boundaries & 9 sequence flows
+│   ├── API.md                # Versioned endpoints, cookies, CSRF, headers & CLI examples
+│   ├── DEPLOYMENT.md         # Local ops, backup/restore drills, prod Compose prerequisites
+│   ├── PERFORMANCE.md        # Phase 6, 8 & 9 verified benchmarks & saturation limits
+│   ├── PORTFOLIO.md          # Technical summary & architectural walkthrough reference
+│   ├── SLO.md                # Provisional 30-day SLIs/SLOs & error budget policy
+│   ├── adr/                  # Architecture Decision Records (0001–0015)
+│   ├── runbooks/             # 16 operational incident runbooks + index
+│   └── screenshots/          # Sanitized desktop, mobile, Grafana & Prometheus captures
+├── frontend/                 # React 19 + Vite SPA, Vitest + axe tests, oxlint config
+├── infrastructure/monitoring/# Prometheus config, 22 alert/SLI rules, Grafana provisioning & 5 dashboards
+├── nginx/                    # Local dev gateway (nginx.conf) & TLS-upstream prod config (nginx.prod.conf)
+├── scripts/init_env.py       # Cross-platform secret generator & validator CLI
+└── tests/                    # Isolated test/bench/monitoring Compose, API/E2E, Lighthouse & resilience suites
+```
+
+---
+
+## Documentation Links
+
+- [Architecture & Sequence Diagrams](docs/ARCHITECTURE.md) · [ADRs](docs/adr/README.md) · [HTTP API Reference](docs/API.md)
+- [Performance Benchmarks](docs/PERFORMANCE.md) · [Deployment & Disaster Recovery](docs/DEPLOYMENT.md) · [Security Threat Model](SECURITY.md)
+- [SLOs](docs/SLO.md) · [Operational Runbooks](docs/runbooks/README.md) · [Portfolio Summary](docs/PORTFOLIO.md)
+- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Final Project Report](PROJECT_FINAL_REPORT.md)
+
+---
+
+## Deployment Limitations & License Status
+
+- **Local Portfolio Baseline Only:** Designed for local containerized evaluation (`127.0.0.1:8081`). Unrestricted public Internet deployment requires external HTTPS termination + HSTS (`docker-compose.prod.yml`), Redis `--requirepass`/TLS, email ownership verification/password recovery, URL phishing reputation checks, and off-host backups (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#remaining-public-deployment-prerequisites)).
+- **License:** No open-source license has been selected yet (`UNLICENSED` / all rights reserved by default until a license is explicitly chosen by the author).
+- **Author & Attribution:** Built by **Kaushik** (`URL Shortener`) across Phases 1–10 with AI coding assistant collaboration (`Antigravity`).

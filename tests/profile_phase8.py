@@ -11,11 +11,12 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+import tempfile
 import time
 
 DEFAULT_PROJECT = "url-shortener-bench"
 DEFAULT_DB = "test_db"
-DEFAULT_MANIFEST = str(Path(os.environ.get("TEMP", ".")) / "urlshortener_phase8_manifest.json")
+DEFAULT_MANIFEST = str(Path(tempfile.gettempdir()) / "urlshortener_phase8_manifest.json")
 
 
 def assert_isolated(project: str, db_name: str) -> None:

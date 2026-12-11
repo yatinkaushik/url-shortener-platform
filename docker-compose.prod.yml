@@ -1,0 +1,46 @@
+# Production-style Compose override (combine with base docker-compose.yml):
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+# Prerequisites before running:
+#   - Replace all placeholder secrets in .env using scripts/init_env.py
+#   - Terminate TLS 1.2+ at an upstream proxy/CDN and set HTTPS SHORT_BASE_URL + CORS_ORIGINS
+#   - Never expose PostgreSQL, Redis, Prometheus, or Grafana directly to public interfaces
+
+services:
+  backend:
+    environment:
+      APP_ENV: production
+      ENABLE_API_DOCS: "false"
+      COOKIE_SECURE: "true"
+      ALLOW_LOCAL_DESTINATION_URLS: "false"
+      SHORT_BASE_URL: ${SHORT_BASE_URL:?HTTPS SHORT_BASE_URL must be set for production}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Explicit HTTPS CORS_ORIGINS must be set for production}
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    mem_limit: 512m
+
+  analytics-worker:
+    environment:
+      APP_ENV: production
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    mem_limit: 256m
+
+  postgres:
+    mem_limit: 512m
+
+  redis:
+    mem_limit: 192m
+
+  redis-ratelimit:
+    mem_limit: 96m
+
+  redis-analytics:
+    mem_limit: 96m
+
+  frontend:
+    mem_limit: 64m
+
+  nginx:
+    volumes:
+      - ./nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+    mem_limit: 128m

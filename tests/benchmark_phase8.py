@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+import tempfile
 import time
 from urllib.parse import urlparse
 import uuid
@@ -25,7 +26,7 @@ import httpx
 DEFAULT_BASE_URL = "http://127.0.0.1:18080"
 DEFAULT_PROJECT = "url-shortener-bench"
 DEFAULT_DB = "test_db"
-DEFAULT_MANIFEST = str(Path(os.environ.get("TEMP", ".")) / "urlshortener_phase8_manifest.json")
+DEFAULT_MANIFEST = str(Path(tempfile.gettempdir()) / "urlshortener_phase8_manifest.json")
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"

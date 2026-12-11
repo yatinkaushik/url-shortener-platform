@@ -26,11 +26,21 @@ venv/
 .venv/
 env/
 
-# Testing
+# Testing & scanner artifacts
 .pytest_cache/
 .coverage
 htmlcov/
 coverage/
+playwright-report/
+test-results/
+.trivycache/
+*.sbom*
+*.sarif
+
+# Screenshots (exclude raw ad-hoc captures; keep curated docs/screenshots/)
+screenshots/
+!docs/screenshots/
+!docs/screenshots/*.png
 
 # IDE
 .vscode/

@@ -18,12 +18,13 @@ import os
 from pathlib import Path
 import random
 import subprocess
+import tempfile
 import time
 import uuid
 
 BASE62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 DEFAULT_OUTPUT = str(
-    Path(os.environ.get("TEMP", ".")) / "urlshortener_phase8_manifest.json"
+    Path(tempfile.gettempdir()) / "urlshortener_phase8_manifest.json"
 )
 SYNTH_PASSWORD = "BenchSynthUser-2026!"
 

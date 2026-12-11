@@ -1,0 +1,20 @@
+title = "URL Shortener Gitleaks Policy"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Explicit non-production synthetic placeholder strings used strictly in .env.example, docker-compose defaults, and isolated test fixtures"
+regexes = [
+  '''isolated-test-[a-z0-9-]+''',
+  '''dev-local-[a-z0-9-]+''',
+  '''change_me_[a-z0-9_]+''',
+  '''TestGrafanaPassword123''',
+  '''BenchSynthUser-2026!''',
+]
+paths = [
+  '''^\.env\.example$''',
+  '''^docker-compose\.yml$''',
+  '''^tests/''',
+  '''^backend/tests/''',
+]

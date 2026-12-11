@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-quality:
+    name: Backend Quality & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+      - name: Install backend dev dependencies
+        run: python -m pip install --no-cache-dir -r backend/requirements-dev.txt
+      - name: Compile Python sources cleanly
+        run: python -m compileall -q backend/app backend/tests scripts tests
+      - name: Run unit tests (no external DB/Redis)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          APP_ENV: testing
+          DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+          REDIS_URL: redis://localhost:6379/0
+          RATE_LIMIT_REDIS_URL: redis://localhost:6379/1
+          ANALYTICS_REDIS_URL: redis://localhost:6379/2
+          CSRF_SECRET_KEY: ci-unit-csrf-secret-key-at-least-32-bytes
+          ANALYTICS_HMAC_SECRET: ci-unit-hmac-secret-key-at-least-32-bytes
+        run: pytest -q backend/tests -m "not integration" --cov=backend/app --cov-report=term-missing
+      - name: Audit Python dependencies
+        run: pip-audit -r backend/requirements.txt -r backend/requirements-dev.txt
+
+  frontend-quality:
+    name: Frontend Lint, Tests, Coverage & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install pinned Node dependencies
+        run: npm ci
+      - name: Run linter
+        run: npm run lint
+      - name: Run Vitest tests with statement threshold
+        run: npx vitest run --coverage --coverage.thresholds.statements=70
+      - name: Build production bundle
+        run: npm run build
+      - name: Audit production NPM dependencies
+        run: npm audit --omit=dev
+
+  monitoring-validation:
+    name: Prometheus & Grafana Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Prometheus config, rules, and alert unit tests
+        run: |
+          docker run --rm --entrypoint /bin/promtool \
+            -v "${PWD}/infrastructure/monitoring/prometheus:/etc/prometheus:ro" \
+            -v "${PWD}/tests/prometheus:/tests:ro" \
+            prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint /bin/promtool \
+            -v "${PWD}/infrastructure/monitoring/prometheus:/etc/prometheus:ro" \
+            prom/prometheus:v3.2.1 check rules /etc/prometheus/alerts.yml
+          docker run --rm --entrypoint /bin/promtool \
+            -v "${PWD}/infrastructure/monitoring/prometheus:/etc/prometheus:ro" \
+            -v "${PWD}/tests/prometheus:/tests:ro" \
+            prom/prometheus:v3.2.1 test rules /tests/alerts.test.yml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Validate Grafana dashboards JSON & provisioning YAML
+        run: |
+          python -m pip install --no-cache-dir pyyaml
+          python -c "
+          import json, pathlib, yaml
+          for f in pathlib.Path('infrastructure/monitoring/grafana/provisioning').rglob('*.yml'):
+              yaml.safe_load(f.read_text(encoding='utf-8'))
+          dashboards = list(pathlib.Path('infrastructure/monitoring/grafana/dashboards').glob('*.json'))
+          assert len(dashboards) == 5, dashboards
+          for d in dashboards:
+              parsed = json.loads(d.read_text(encoding='utf-8'))
+              assert parsed.get('uid') and parsed.get('panels'), d.name
+          print(f'Validated {len(dashboards)} Grafana dashboards cleanly.')
+          "
+
+  repository-security:
+    name: Repository Security & Compose Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Verify no sensitive artifacts are tracked
+        run: |
+          python -c "
+          import subprocess
+          tracked = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
+          forbidden = [f for f in tracked if f.endswith(('.dump', '.bak')) or f.split('/')[-1].startswith('.env') and not f.endswith('.env.example')]
+          assert not forbidden, f'Forbidden tracked files: {forbidden}'
+          print(f'Checked {len(tracked)} tracked files; zero secret/backup files tracked.')
+          "
+      - name: Test bootstrap script and validate Compose definitions
+        run: |
+          python scripts/init_env.py --env-file /tmp/ci-test.env --gateway-port 18081
+          python scripts/init_env.py --env-file /tmp/ci-test.env --validate-only
+          docker compose --env-file /tmp/ci-test.env config --quiet
+          docker compose --env-file /tmp/ci-test.env --profile monitoring config --quiet
+          SHORT_BASE_URL=https://short.example.invalid CORS_ORIGINS=https://short.example.invalid \
+            docker compose --env-file /tmp/ci-test.env -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+          docker compose -f tests/docker-compose.test.yml -f tests/docker-compose.monitoring.test.yml config --quiet
+          rm -f /tmp/ci-test.env
+      - name: Run Gitleaks full-history secret scan
+        run: |
+          docker run --rm -v "${PWD}:/repo:ro" zricethezav/gitleaks:v8.24.2 detect --source /repo --log-opts="--all" --config /repo/.gitleaks.toml --no-banner
+
+  integration-verification:
+    name: Isolated Stack Integration, Coverage & E2E
+    runs-on: ubuntu-latest
+    needs: [backend-quality, frontend-quality, monitoring-validation, repository-security]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Start isolated test + monitoring stack
+        run: docker compose -p url-shortener-test -f tests/docker-compose.test.yml -f tests/docker-compose.monitoring.test.yml up -d --build --wait
+      - name: Run full pytest suite with 90% coverage gate
+        run: docker exec url-shortener-test-backend-1 pytest -v --cov=app --cov-report=term-missing --cov-fail-under=90
+      - name: Run isolated API and gateway security checks
+        run: python tests/verify_isolated_api.py
+      - name: Install Playwright Chromium & run isolated browser E2E
+        env:
+          SKIP_PRIMARY_READONLY: "1"
+        run: |
+          python -m pip install --no-cache-dir playwright jsqr
+          python -m playwright install chromium --with-deps
+          python tests/verify_browser.py
+      - name: Run isolated observability & failure-injection suite
+        run: python tests/verify_phase9_monitoring.py
+      - name: Tear down isolated test stack cleanly
+        if: always()
+        run: docker compose -p url-shortener-test -f tests/docker-compose.test.yml -f tests/docker-compose.monitoring.test.yml down -v --remove-orphans
+
+  fresh-install-check:
+    name: Clean Export Fresh Installation Check
+    runs-on: ubuntu-latest
+    needs: [repository-security]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Export clean tracked archive & boot fresh stack on port 18082
+        run: |
+          mkdir -p /tmp/fresh-shortener
+          git archive HEAD | tar -x -C /tmp/fresh-shortener
+          cd /tmp/fresh-shortener
+          python scripts/init_env.py --gateway-port 18082 --short-base-url http://localhost:18082
+          docker compose -p url-shortener-fresh up -d --build --wait
+          curl -fsS http://127.0.0.1:18082/health
+          python -c "
+          import json, urllib.request
+          req = urllib.request.Request(
+              'http://127.0.0.1:18082/api/v1/shorten',
+              data=json.dumps({'url': 'https://example.com/fresh-ci'}).encode(),
+              headers={'Content-Type': 'application/json'},
+              method='POST',
+          )
+          with urllib.request.urlopen(req, timeout=10) as r:
+              assert r.status == 201
+          print('Fresh installation smoke test passed cleanly.')
+          "
+      - name: Clean up fresh installation stack
+        if: always()
+        run: |
+          if [ -d /tmp/fresh-shortener ]; then
+            cd /tmp/fresh-shortener && docker compose -p url-shortener-fresh down -v --remove-orphans || true
+            rm -rf /tmp/fresh-shortener
+          fi
