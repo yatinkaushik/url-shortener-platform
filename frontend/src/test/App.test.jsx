@@ -66,8 +66,8 @@ describe("URL Shortener Frontend", () => {
       })
     );
 
-    // QR preview & PNG download attribute
-    const qrImg = screen.getByAltText("QR code for AbC1234");
+    // QR preview & PNG download attribute (QRPreview mounts asynchronously)
+    const qrImg = await screen.findByAltText("QR code for AbC1234");
     expect(qrImg).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Download PNG/i })).toHaveAttribute(
       "download",
