@@ -58,7 +58,7 @@ def assert_security_headers(hdrs: dict[str, str]):
     assert "/" not in hdrs.get("server", ""), hdrs
 
 
-def reset_isolated_rate_limits(redis_c: str):
+def reset_isolated_rate_limits(redis_c: str, nginx_c: str | None = None):
     keys = subprocess.check_output(
         ["docker", "exec", redis_c, "redis-cli", "KEYS", "ratelimit:*"],
         text=True,
@@ -66,6 +66,17 @@ def reset_isolated_rate_limits(redis_c: str):
     keys = [k.strip() for k in keys if k.strip()]
     if keys:
         subprocess.check_call(["docker", "exec", redis_c, "redis-cli", "DEL", *keys], stdout=subprocess.DEVNULL)
+    if nginx_c:
+        # Restart only the isolated test gateway container to clear in-memory limit_req_zone buckets
+        # between independent verification sections on fast CI runners.
+        subprocess.check_call(["docker", "restart", nginx_c], stdout=subprocess.DEVNULL)
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            s, _, _ = request("GET", "/health")
+            if s == 200:
+                return
+            time.sleep(0.2)
+        raise RuntimeError(f"Isolated gateway {nginx_c} did not become ready after restart.")
 
 
 def main():
@@ -73,8 +84,9 @@ def main():
     rl_c = f"{TEST_PROJECT}-redis-ratelimit-1"
     pg_c = f"{TEST_PROJECT}-postgres-1"
     be_c = f"{TEST_PROJECT}-backend-1"
+    ng_c = f"{TEST_PROJECT}-nginx-1"
 
-    reset_isolated_rate_limits(rl_c)
+    reset_isolated_rate_limits(rl_c, ng_c)
 
     # 1. Gateway security headers, dual-Redis health & API docs routing when enabled
     s, h, b_health = request("GET", "/health?check=1")
@@ -154,7 +166,7 @@ def main():
     print("6. Negative caching (1 DB query for 2 requests) + invalid-format skip PASS")
 
     # 7. Phase 4: Custom aliases, case sensitivity, 409 conflicts, reserved rejection, negative-cache overwrite
-    reset_isolated_rate_limits(rl_c)
+    reset_isolated_rate_limits(rl_c, ng_c)
     run_tag = uuid.uuid4().hex[:6]
     ca_lower = f"api-{run_tag}_1"
     ca_upper = ca_lower.upper()
@@ -231,7 +243,7 @@ def main():
     print("7. Phase 4 custom aliases, 409 conflicts, case sensitivity, negative cache & SPA reservation PASS")
 
     # 8. Phase 5: Auth, CSRF, ownership, lifecycle edits, cross-account isolation & cache consistency
-    reset_isolated_rate_limits(rl_c)
+    reset_isolated_rate_limits(rl_c, ng_c)
     subprocess.check_call(
         ["docker", "compose", "-p", TEST_PROJECT, "-f", "tests/docker-compose.test.yml", "restart", "nginx"],
         stdout=subprocess.DEVNULL,
@@ -417,7 +429,7 @@ def main():
     print("8. Phase 5 gateway auth, CSRF, ownership, lifecycle & cross-account isolation PASS")
 
     # 9. Forged X-Forwarded-For / X-Real-IP headers MUST NOT bypass rate limit
-    reset_isolated_rate_limits(rl_c)
+    reset_isolated_rate_limits(rl_c, ng_c)
     statuses = []
     for i in range(11):
         forged = {
@@ -433,7 +445,7 @@ def main():
     print("9. Forged forwarding headers blocked; rate limit enforced (10x 201, 11th 429) PASS")
 
     # Reset isolated rate limits cleanly after saturation test
-    reset_isolated_rate_limits(rl_c)
+    reset_isolated_rate_limits(rl_c, ng_c)
 
 
 if __name__ == "__main__":
