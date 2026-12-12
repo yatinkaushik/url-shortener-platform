@@ -346,7 +346,20 @@ def test_analytics_connect_timeout_preserves_local_and_adapts_single_endpoint(mo
         ANALYTICS_INGEST_TIMEOUT_SECONDS=0.35,
     )
     assert local_split.effective_analytics_connect_timeout_seconds == 0.35
-    assert local_split.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS == 0.0
+    assert local_split.effective_analytics_socket_timeout_seconds == 0.35
+    assert local_split.effective_health_check_redis_cache_ttl_seconds == 0.0
+
+    # Even without optional timeout env vars, render_edge + rediss:// picks up safe cloud defaults
+    render_minimal = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="rediss://default:pass@upstash.io:6379",
+        PROXY_TRUST_MODE="render_edge",
+    )
+    assert render_minimal.effective_redis_socket_timeout_seconds == 5.0
+    assert render_minimal.effective_analytics_socket_timeout_seconds == 2.5
+    assert render_minimal.effective_analytics_connect_timeout_seconds == 5.0
+    assert render_minimal.effective_health_check_redis_cache_ttl_seconds == 60.0
 
     shared_cloud = Settings(
         _env_file=None,
@@ -356,6 +369,7 @@ def test_analytics_connect_timeout_preserves_local_and_adapts_single_endpoint(mo
         ANALYTICS_INGEST_TIMEOUT_SECONDS=2.0,
     )
     assert shared_cloud.effective_analytics_connect_timeout_seconds == 5.0
+    assert shared_cloud.effective_analytics_socket_timeout_seconds == 2.0
 
     explicit_cloud = Settings(
         _env_file=None,

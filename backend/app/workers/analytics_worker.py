@@ -240,8 +240,8 @@ class AnalyticsWorker:
         self.redis_conn = redis.Redis.from_url(
             self.redis_url,
             decode_responses=True,
-            socket_connect_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
-            socket_timeout=max(settings.REDIS_SOCKET_TIMEOUT_SECONDS, 5.0),
+            socket_connect_timeout=settings.effective_redis_socket_timeout_seconds,
+            socket_timeout=max(settings.effective_redis_socket_timeout_seconds, 5.0),
         )
         self.db_conn: Optional[psycopg.Connection] = None
 

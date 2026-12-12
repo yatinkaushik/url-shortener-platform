@@ -283,12 +283,46 @@ class Settings(BaseSettings):
         return self.ANALYTICS_REDIS_URL or self.REDIS_URL
 
     @property
+    def effective_redis_socket_timeout_seconds(self) -> float:
+        if "REDIS_SOCKET_TIMEOUT_SECONDS" in self.model_fields_set:
+            return self.REDIS_SOCKET_TIMEOUT_SECONDS
+        if self.PROXY_TRUST_MODE == "render_edge" or self.REDIS_URL.startswith("rediss://"):
+            return max(self.REDIS_SOCKET_TIMEOUT_SECONDS, 5.0)
+        return self.REDIS_SOCKET_TIMEOUT_SECONDS
+
+    @property
+    def effective_analytics_socket_timeout_seconds(self) -> float:
+        if "ANALYTICS_INGEST_TIMEOUT_SECONDS" in self.model_fields_set:
+            return self.ANALYTICS_INGEST_TIMEOUT_SECONDS
+        if (
+            self.PROXY_TRUST_MODE == "render_edge"
+            or self.effective_analytics_redis_url.startswith("rediss://")
+        ):
+            return max(self.ANALYTICS_INGEST_TIMEOUT_SECONDS, 2.5)
+        return self.ANALYTICS_INGEST_TIMEOUT_SECONDS
+
+    @property
     def effective_analytics_connect_timeout_seconds(self) -> float:
         if self.ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS is not None:
             return self.ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS
-        if self.effective_analytics_redis_url == self.REDIS_URL:
-            return max(self.ANALYTICS_INGEST_TIMEOUT_SECONDS, self.REDIS_SOCKET_TIMEOUT_SECONDS)
-        return self.ANALYTICS_INGEST_TIMEOUT_SECONDS
+        if (
+            self.effective_analytics_redis_url == self.REDIS_URL
+            or self.PROXY_TRUST_MODE == "render_edge"
+            or self.effective_analytics_redis_url.startswith("rediss://")
+        ):
+            return max(
+                self.effective_analytics_socket_timeout_seconds,
+                self.effective_redis_socket_timeout_seconds,
+            )
+        return self.effective_analytics_socket_timeout_seconds
+
+    @property
+    def effective_health_check_redis_cache_ttl_seconds(self) -> float:
+        if "HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS" in self.model_fields_set:
+            return float(self.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS)
+        if self.PROXY_TRUST_MODE == "render_edge":
+            return 60.0
+        return float(self.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS)
 
     @property
     def effective_cookie_secure(self) -> bool:

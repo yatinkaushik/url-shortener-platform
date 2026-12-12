@@ -58,7 +58,7 @@ def _evaluate_redis_statuses() -> dict[str, str]:
       analytics_redis_client once when healthy so one probe takes 1 command instead of 3,
       falling back to redis_client if analytics hits a tighter timeout.
     """
-    cache_ttl = float(settings.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS)
+    cache_ttl = settings.effective_health_check_redis_cache_ttl_seconds
     cache_key = (
         id(redis_client),
         id(rate_limit_redis_client),

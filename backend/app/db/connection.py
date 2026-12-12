@@ -34,8 +34,8 @@ analytics_db_pool = ConnectionPool(
 redis_client = redis.Redis.from_url(
     settings.REDIS_URL,
     decode_responses=True,
-    socket_connect_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
-    socket_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+    socket_connect_timeout=settings.effective_redis_socket_timeout_seconds,
+    socket_timeout=settings.effective_redis_socket_timeout_seconds,
     socket_keepalive=True,
     max_connections=64,
 )
@@ -43,8 +43,8 @@ redis_client = redis.Redis.from_url(
 rate_limit_redis_client = redis.Redis.from_url(
     settings.effective_rate_limit_redis_url,
     decode_responses=True,
-    socket_connect_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
-    socket_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+    socket_connect_timeout=settings.effective_redis_socket_timeout_seconds,
+    socket_timeout=settings.effective_redis_socket_timeout_seconds,
     socket_keepalive=True,
     max_connections=64,
 )
@@ -53,7 +53,7 @@ analytics_redis_client = redis.Redis.from_url(
     settings.effective_analytics_redis_url,
     decode_responses=True,
     socket_connect_timeout=settings.effective_analytics_connect_timeout_seconds,
-    socket_timeout=settings.ANALYTICS_INGEST_TIMEOUT_SECONDS,
+    socket_timeout=settings.effective_analytics_socket_timeout_seconds,
     socket_keepalive=True,
     max_connections=64,
 )
