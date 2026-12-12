@@ -312,10 +312,17 @@ def test_vercel_and_render_manifests_enforce_security_and_route_precedence(tmp_p
     spec.loader.exec_module(helper)
 
     tmp_vercel = tmp_path / "vercel.json"
-    tmp_vercel.write_text(vercel_path.read_text(encoding="utf-8"), encoding="utf-8")
+    tmp_vercel.write_text(
+        vercel_path.read_text(encoding="utf-8").replace(
+            "https://url-shortener-backend-1oia.onrender.com",
+            "https://YOUR_RENDER_SERVICE.onrender.com",
+        ),
+        encoding="utf-8",
+    )
     updated_count = helper.update_vercel_backend_origin(tmp_vercel, "https://demo-api.onrender.com/")
     assert updated_count >= 5
     assert "https://demo-api.onrender.com/api/:path*" in tmp_vercel.read_text(encoding="utf-8")
+    assert "https://url-shortener-backend-1oia.onrender.com/api/:path*" in vercel_path.read_text(encoding="utf-8")
     with pytest.raises(ValueError):
         helper.update_vercel_backend_origin(tmp_vercel, "http://insecure.onrender.com")
 
@@ -323,3 +330,171 @@ def test_vercel_and_render_manifests_enforce_security_and_route_precedence(tmp_p
     assert len(secrets_dict["CSRF_SECRET_KEY"]) >= 32
     assert len(secrets_dict["ANALYTICS_HMAC_SECRET"]) >= 32
     assert secrets_dict["CSRF_SECRET_KEY"] != secrets_dict["ANALYTICS_HMAC_SECRET"]
+
+
+def test_analytics_connect_timeout_preserves_local_and_adapts_single_endpoint(monkeypatch):
+    monkeypatch.delenv("RATE_LIMIT_REDIS_URL", raising=False)
+    monkeypatch.delenv("ANALYTICS_REDIS_URL", raising=False)
+    monkeypatch.delenv("ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS", raising=False)
+
+    local_split = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="redis://redis:6379/0",
+        ANALYTICS_REDIS_URL="redis://redis-analytics:6379/0",
+        REDIS_SOCKET_TIMEOUT_SECONDS=2.0,
+        ANALYTICS_INGEST_TIMEOUT_SECONDS=0.35,
+    )
+    assert local_split.effective_analytics_connect_timeout_seconds == 0.35
+    assert local_split.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS == 0.0
+
+    shared_cloud = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="rediss://default:pass@upstash.io:6379",
+        REDIS_SOCKET_TIMEOUT_SECONDS=5.0,
+        ANALYTICS_INGEST_TIMEOUT_SECONDS=2.0,
+    )
+    assert shared_cloud.effective_analytics_connect_timeout_seconds == 5.0
+
+    explicit_cloud = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="rediss://default:pass@upstash.io:6379",
+        REDIS_SOCKET_TIMEOUT_SECONDS=5.0,
+        ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS=7.5,
+        ANALYTICS_INGEST_TIMEOUT_SECONDS=2.0,
+    )
+    assert explicit_cloud.effective_analytics_connect_timeout_seconds == 7.5
+
+
+def test_health_check_redis_cache_respects_ttl_invalidation_and_never_falsifies(monkeypatch):
+    import app.api.health as health_mod
+
+    cloud_cfg = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="rediss://default:pass@upstash.io:6379",
+        REDIS_SOCKET_TIMEOUT_SECONDS=5.0,
+        ANALYTICS_INGEST_TIMEOUT_SECONDS=2.0,
+        HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS=60.0,
+    )
+    ping_calls = {"analytics": 0, "redis": 0}
+    analytics_should_timeout = False
+
+    class _FakeAnalyticsRedis:
+        def ping(self):
+            ping_calls["analytics"] += 1
+            if analytics_should_timeout:
+                raise TimeoutError("simulated cross-region analytics timeout")
+            return True
+
+    class _FakeSharedRedis:
+        def ping(self):
+            ping_calls["redis"] += 1
+            return True
+
+    class _FakeDbConn:
+        def cursor(self):
+            cur = MagicMock()
+            cur.__enter__.return_value = cur
+            cur.__exit__.return_value = False
+            cur.fetchone.return_value = (1,)
+            return cur
+
+    class _FakeDbCtx:
+        def __enter__(self):
+            return _FakeDbConn()
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(health_mod, "settings", cloud_cfg)
+    monkeypatch.setattr(health_mod, "analytics_redis_client", _FakeAnalyticsRedis())
+    monkeypatch.setattr(health_mod, "redis_client", _FakeSharedRedis())
+    monkeypatch.setattr(health_mod, "rate_limit_redis_client", _FakeSharedRedis())
+    monkeypatch.setattr(health_mod, "get_db_connection", lambda: _FakeDbCtx())
+    monkeypatch.setattr(health_mod, "are_migrations_current", lambda _c: True)
+    health_mod.invalidate_redis_health_cache()
+
+    first = health_mod._evaluate_readiness()
+    second = health_mod._evaluate_readiness()
+    assert first.status == "healthy"
+    assert second.status == "healthy"
+    # Second probe hit the 60s readiness cache instead of pinging Upstash again
+    assert ping_calls["analytics"] == 1
+
+    # Simulate live runtime failure -> invalidates cache immediately so degraded state is reported truthfully
+    analytics_should_timeout = True
+    health_mod.invalidate_redis_health_cache()
+    degraded = health_mod._evaluate_readiness()
+    assert degraded.status == "degraded"
+    assert degraded.services["analytics"] == "degraded"
+    assert degraded.services["redis"] == "healthy"
+    assert ping_calls["analytics"] == 2
+    health_mod.invalidate_redis_health_cache()
+
+
+def test_shared_single_endpoint_analytics_timeout_never_reports_false_healthy(monkeypatch):
+    import app.api.health as health_mod
+
+    monkeypatch.delenv("RATE_LIMIT_REDIS_URL", raising=False)
+    monkeypatch.delenv("ANALYTICS_REDIS_URL", raising=False)
+    cloud_cfg = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="rediss://default:pass@upstash.io:6379",
+        HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS=60.0,
+    )
+    fake_analytics = MagicMock()
+    fake_analytics.ping.side_effect = TimeoutError("analytics handshake timed out")
+    fake_cache = MagicMock()
+    fake_cache.ping.return_value = True
+
+    monkeypatch.setattr(health_mod, "settings", cloud_cfg)
+    monkeypatch.setattr(health_mod, "analytics_redis_client", fake_analytics)
+    monkeypatch.setattr(health_mod, "redis_client", fake_cache)
+    monkeypatch.setattr(health_mod, "rate_limit_redis_client", fake_cache)
+    # Match un-mocked ID tuple check to exercise shared-endpoint single-ping branch
+    monkeypatch.setattr(
+        health_mod,
+        "_BASE_REDIS_CLIENT_IDS",
+        (id(fake_cache), id(fake_cache), id(fake_analytics)),
+    )
+    health_mod.invalidate_redis_health_cache()
+
+    statuses = health_mod._evaluate_redis_statuses()
+    assert statuses == {"redis": "healthy", "rate_limiter": "healthy", "analytics": "degraded"}
+    fake_analytics.ping.assert_called_once()
+    fake_cache.ping.assert_called_once()
+    health_mod.invalidate_redis_health_cache()
+
+
+def test_analytics_ingest_timeout_does_not_fail_redirect_and_invalidates_health(monkeypatch):
+    import app.services.analytics_ingest as ingest_mod
+    import app.api.health as health_mod
+    from datetime import datetime, timezone
+
+    invalidation_calls = 0
+
+    def _track_invalidate():
+        nonlocal invalidation_calls
+        invalidation_calls += 1
+
+    broken_redis = MagicMock()
+    broken_redis.xadd.side_effect = TimeoutError("simulated upstash write timeout")
+    monkeypatch.setattr(ingest_mod, "analytics_redis_client", broken_redis)
+    monkeypatch.setattr(health_mod, "invalidate_redis_health_cache", _track_invalidate)
+
+    snap = ingest_mod.ClickEventSnapshot(
+        url_id=42,
+        occurred_at=datetime.now(timezone.utc),
+        client_ip="198.51.100.1",
+        raw_referer="https://referrer.example/path",
+        raw_user_agent="Mozilla/5.0",
+        is_prefetch=False,
+    )
+    ok = ingest_mod.submit_click_snapshot(snap)
+    assert ok is False
+    assert invalidation_calls >= 1
+

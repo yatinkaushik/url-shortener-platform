@@ -157,6 +157,11 @@ def submit_click_snapshot(snapshot: ClickEventSnapshot) -> bool:
         notify_analytics_consumer()
         return True
     except Exception as exc:
+        try:
+            from app.api.health import invalidate_redis_health_cache
+            invalidate_redis_health_cache()
+        except Exception:
+            pass
         _record_enqueue(False)
         ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="dropped").inc()
         logger.warning(

@@ -141,7 +141,9 @@ class Settings(BaseSettings):
         default="dev-local-analytics-hmac-key-not-for-prod-32",
         repr=False,
     )
-    ANALYTICS_INGEST_TIMEOUT_SECONDS: float = Field(default=0.35, gt=0.0, le=5.0)
+    ANALYTICS_INGEST_TIMEOUT_SECONDS: float = Field(default=0.35, gt=0.0, le=15.0)
+    ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS: Optional[float] = Field(default=None, gt=0.0, le=30.0)
+    HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS: float = Field(default=0.0, ge=0.0, le=300.0)
     ANALYTICS_STREAM_NAME: str = "analytics:clicks"
     ANALYTICS_DLQ_STREAM_NAME: str = "analytics:clicks:dlq"
     ANALYTICS_CONSUMER_GROUP: str = "analytics_workers"
@@ -279,6 +281,14 @@ class Settings(BaseSettings):
     @property
     def effective_analytics_redis_url(self) -> str:
         return self.ANALYTICS_REDIS_URL or self.REDIS_URL
+
+    @property
+    def effective_analytics_connect_timeout_seconds(self) -> float:
+        if self.ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS is not None:
+            return self.ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS
+        if self.effective_analytics_redis_url == self.REDIS_URL:
+            return max(self.ANALYTICS_INGEST_TIMEOUT_SECONDS, self.REDIS_SOCKET_TIMEOUT_SECONDS)
+        return self.ANALYTICS_INGEST_TIMEOUT_SECONDS
 
     @property
     def effective_cookie_secure(self) -> bool:

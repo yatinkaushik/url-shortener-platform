@@ -163,6 +163,11 @@ def enforce_rate_limit(
     except HTTPException:
         raise
     except Exception as exc:
+        try:
+            from app.api.health import invalidate_redis_health_cache
+            invalidate_redis_health_cache()
+        except Exception:
+            pass
         logger.error(
             "Rate limiter Redis error: scope=%s err=%s fail_closed=%s",
             safe_scope,

@@ -341,6 +341,12 @@ class AnalyticsWorker:
                 conn.rollback()
             except Exception:
                 pass
+            if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)) or conn.closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self.db_conn = None
             logger.error("Transient PostgreSQL worker failure: %s", type(exc).__name__)
             for msg_id, fields, _parsed in valid_items:
                 attempts = self._retry_counts.get(msg_id, 0) + 1
@@ -414,6 +420,13 @@ class AnalyticsWorker:
                 )
             return deleted
         except Exception as exc:
+            if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+                try:
+                    if self.db_conn is not None:
+                        self.db_conn.close()
+                except Exception:
+                    pass
+                self.db_conn = None
             logger.warning("Retention pruning error: %s", type(exc).__name__)
             return 0
 

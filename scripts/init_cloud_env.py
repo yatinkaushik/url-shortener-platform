@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import secrets
 from urllib.parse import urlparse
 
 
 DEFAULT_VERCEL_JSON = Path(__file__).resolve().parents[1] / "frontend" / "vercel.json"
+_RENDER_ORIGIN_RE = re.compile(r"https://[A-Za-z0-9_.-]+\.onrender\.com")
 
 
 def _validate_https_origin(raw_url: str) -> str:
@@ -25,14 +27,11 @@ def _validate_https_origin(raw_url: str) -> str:
 def update_vercel_backend_origin(vercel_json_path: Path, backend_origin: str) -> int:
     normalized = _validate_https_origin(backend_origin)
     raw = vercel_json_path.read_text(encoding="utf-8")
-    placeholder = "https://YOUR_RENDER_SERVICE.onrender.com"
-    if placeholder not in raw:
+    updated, replacements = _RENDER_ORIGIN_RE.subn(normalized, raw)
+    if replacements == 0:
         raise ValueError(
-            f"Placeholder '{placeholder}' not found in {vercel_json_path}. "
-            "Edit frontend/vercel.json manually if already customized."
+            f"No Render origin placeholder or *.onrender.com destination found in {vercel_json_path}."
         )
-    updated = raw.replace(placeholder, normalized)
-    replacements = raw.count(placeholder)
     vercel_json_path.write_text(updated, encoding="utf-8")
     return replacements
 

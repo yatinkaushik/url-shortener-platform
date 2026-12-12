@@ -52,7 +52,7 @@ rate_limit_redis_client = redis.Redis.from_url(
 analytics_redis_client = redis.Redis.from_url(
     settings.effective_analytics_redis_url,
     decode_responses=True,
-    socket_connect_timeout=settings.ANALYTICS_INGEST_TIMEOUT_SECONDS,
+    socket_connect_timeout=settings.effective_analytics_connect_timeout_seconds,
     socket_timeout=settings.ANALYTICS_INGEST_TIMEOUT_SECONDS,
     socket_keepalive=True,
     max_connections=64,

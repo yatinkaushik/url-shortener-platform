@@ -1,4 +1,7 @@
 import logging
+import threading
+import time
+from typing import Optional
 from fastapi import APIRouter, HTTPException
 
 from app.core.config import settings
@@ -14,6 +17,21 @@ from app.schemas.url import HealthResponse
 logger = logging.getLogger("url_shortener")
 router = APIRouter()
 
+_BASE_REDIS_CLIENT_IDS = (
+    id(redis_client),
+    id(rate_limit_redis_client),
+    id(analytics_redis_client),
+)
+_redis_health_lock = threading.Lock()
+_redis_health_cache: Optional[dict] = None
+
+
+def invalidate_redis_health_cache() -> None:
+    """Clear cached Redis readiness status immediately when a live runtime error occurs."""
+    global _redis_health_cache
+    with _redis_health_lock:
+        _redis_health_cache = None
+
 
 @router.get("/")
 def root():
@@ -28,6 +46,111 @@ def root():
 def liveness_check():
     """Lightweight process liveness probe (does not query external dependencies)."""
     return {"status": "alive"}
+
+
+def _evaluate_redis_statuses() -> dict[str, str]:
+    global _redis_health_cache
+    """
+    Evaluate Redis readiness for cache, rate limiter, and analytics.
+    - When HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS > 0 (cloud mode), caches verified states
+      for up to TTL seconds (or min(TTL, 15s) when degraded) to protect free-tier quotas.
+    - When all three roles share one un-mocked Redis endpoint (e.g. Upstash Free), checks
+      analytics_redis_client once when healthy so one probe takes 1 command instead of 3,
+      falling back to redis_client if analytics hits a tighter timeout.
+    """
+    cache_ttl = float(settings.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS)
+    cache_key = (
+        id(redis_client),
+        id(rate_limit_redis_client),
+        id(analytics_redis_client),
+        bool(settings.ANALYTICS_ENABLED),
+        settings.REDIS_URL,
+        settings.effective_rate_limit_redis_url,
+        settings.effective_analytics_redis_url,
+        cache_ttl,
+    )
+    now = time.monotonic()
+
+    if cache_ttl > 0.0:
+        with _redis_health_lock:
+            cached = _redis_health_cache
+            if cached is not None and cached["key"] == cache_key:
+                statuses = cached["statuses"]
+                all_healthy = all(
+                    v in {"healthy", "disabled"} for v in statuses.values()
+                )
+                effective_ttl = cache_ttl if all_healthy else min(cache_ttl, 15.0)
+                if (now - cached["checked_at"]) < effective_ttl:
+                    return dict(statuses)
+
+    statuses = {
+        "redis": "unknown",
+        "rate_limiter": "unknown",
+        "analytics": "disabled" if not settings.ANALYTICS_ENABLED else "unknown",
+    }
+
+    unmocked = (
+        id(redis_client),
+        id(rate_limit_redis_client),
+        id(analytics_redis_client),
+    ) == _BASE_REDIS_CLIENT_IDS
+    shared_single_endpoint = (
+        unmocked
+        and cache_ttl > 0.0
+        and settings.ANALYTICS_ENABLED
+        and settings.effective_rate_limit_redis_url == settings.REDIS_URL
+        and settings.effective_analytics_redis_url == settings.REDIS_URL
+    )
+
+    if shared_single_endpoint:
+        try:
+            analytics_redis_client.ping()
+            statuses["redis"] = "healthy"
+            statuses["rate_limiter"] = "healthy"
+            statuses["analytics"] = "healthy"
+        except Exception as exc:
+            logger.warning("Readiness analytics Redis check degraded: %s", type(exc).__name__)
+            statuses["analytics"] = "degraded"
+            try:
+                redis_client.ping()
+                statuses["redis"] = "healthy"
+                statuses["rate_limiter"] = "healthy"
+            except Exception as cache_exc:
+                logger.warning("Readiness shared Redis check degraded: %s", type(cache_exc).__name__)
+                statuses["redis"] = "degraded"
+                statuses["rate_limiter"] = "degraded"
+    else:
+        try:
+            redis_client.ping()
+            statuses["redis"] = "healthy"
+        except Exception as exc:
+            logger.warning("Readiness cache Redis check degraded: %s", type(exc).__name__)
+            statuses["redis"] = "degraded"
+
+        try:
+            rate_limit_redis_client.ping()
+            statuses["rate_limiter"] = "healthy"
+        except Exception as exc:
+            logger.warning("Readiness rate-limiter Redis check degraded: %s", type(exc).__name__)
+            statuses["rate_limiter"] = "degraded"
+
+        if settings.ANALYTICS_ENABLED:
+            try:
+                analytics_redis_client.ping()
+                statuses["analytics"] = "healthy"
+            except Exception as exc:
+                logger.warning("Readiness analytics Redis check degraded: %s", type(exc).__name__)
+                statuses["analytics"] = "degraded"
+
+    if cache_ttl > 0.0:
+        with _redis_health_lock:
+            _redis_health_cache = {
+                "key": cache_key,
+                "checked_at": time.monotonic(),
+                "statuses": dict(statuses),
+            }
+
+    return statuses
 
 
 def _evaluate_readiness() -> HealthResponse:
@@ -61,27 +184,7 @@ def _evaluate_readiness() -> HealthResponse:
         if services["migrations"] == "unknown":
             services["migrations"] = "unhealthy"
 
-    try:
-        redis_client.ping()
-        services["redis"] = "healthy"
-    except Exception as exc:
-        logger.warning("Readiness cache Redis check degraded: %s", type(exc).__name__)
-        services["redis"] = "degraded"
-
-    try:
-        rate_limit_redis_client.ping()
-        services["rate_limiter"] = "healthy"
-    except Exception as exc:
-        logger.warning("Readiness rate-limiter Redis check degraded: %s", type(exc).__name__)
-        services["rate_limiter"] = "degraded"
-
-    if settings.ANALYTICS_ENABLED:
-        try:
-            analytics_redis_client.ping()
-            services["analytics"] = "healthy"
-        except Exception as exc:
-            logger.warning("Readiness analytics Redis check degraded: %s", type(exc).__name__)
-            services["analytics"] = "degraded"
+    services.update(_evaluate_redis_statuses())
 
     if services["database"] != "healthy" or services["migrations"] != "healthy":
         raise HTTPException(
