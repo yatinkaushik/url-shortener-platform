@@ -72,9 +72,12 @@ def reset_isolated_rate_limits(redis_c: str, nginx_c: str | None = None):
         subprocess.check_call(["docker", "restart", nginx_c], stdout=subprocess.DEVNULL)
         deadline = time.time() + 15.0
         while time.time() < deadline:
-            s, _, _ = request("GET", "/health")
-            if s == 200:
-                return
+            try:
+                s, _, _ = request("GET", "/health")
+                if s == 200:
+                    return
+            except (urllib.error.URLError, ConnectionError, OSError):
+                pass
             time.sleep(0.2)
         raise RuntimeError(f"Isolated gateway {nginx_c} did not become ready after restart.")
 
