@@ -209,13 +209,14 @@ def verify_failure_injection_and_recovery() -> None:
         except Exception:
             time.sleep(1)
 
-    # B. Stop cache redis -> circuit breaker opens, redirects continue fail-open via PostgreSQL
+    # B. Stop cache redis -> first fail-open request trips circuit breaker, follow-up completes rapidly via PostgreSQL
     _compose("stop", "redis")
     time.sleep(1.5)
-    try:
-        urllib.request.urlopen(f"{GATEWAY_URL}/missingCode99", timeout=5)
-    except urllib.error.HTTPError as exc:
-        assert exc.code == 404
+    for req_timeout in (10, 2):
+        try:
+            urllib.request.urlopen(f"{GATEWAY_URL}/missingCode99", timeout=req_timeout)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
     _compose("start", "redis")
     time.sleep(3.5)
 
