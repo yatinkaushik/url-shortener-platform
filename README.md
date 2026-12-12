@@ -1,5 +1,8 @@
 # URL Shortener
 
+[![CI](https://github.com/yatinkaushik/url-shortener-platform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yatinkaushik/url-shortener-platform/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A security-hardened, observable, containerized URL shortening platform built with **FastAPI**, **React 19 + Vite**, **PostgreSQL 17**, **triple-isolated Redis 7**, **Nginx**, **Prometheus**, and **Grafana**.
 
 ---
