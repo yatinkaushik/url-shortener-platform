@@ -398,7 +398,7 @@ def run_migrations(
     Apply all pending SQL migrations in version order under a PostgreSQL advisory lock.
     Returns the list of versions newly applied or adopted during this run.
     """
-    dsn = conninfo or settings.database_conninfo
+    dsn = conninfo or settings.migration_conninfo
     migrations = discover_migrations(migrations_dir)
     if not migrations:
         raise MigrationError("No SQL migration files found.")
@@ -494,7 +494,7 @@ def get_migration_status(
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
 ) -> dict:
     """Return applied, pending, and drift status for CLI inspection and diagnostics."""
-    dsn = conninfo or settings.database_conninfo
+    dsn = conninfo or settings.migration_conninfo
     migrations = discover_migrations(migrations_dir)
 
     with psycopg.connect(dsn, connect_timeout=settings.DB_CONNECT_TIMEOUT_SECONDS) as conn:

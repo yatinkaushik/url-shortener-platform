@@ -13,6 +13,7 @@ class RegisterRequest(BaseModel):
 
     email: str
     password: str
+    invite_code: Optional[str] = Field(default=None, max_length=128)
 
     @field_validator("email", mode="before")
     @classmethod
@@ -59,6 +60,7 @@ class AuthStatusResponse(BaseModel):
     user: Optional[UserResponse] = None
     csrf_token: str
     auth_mode: Literal["local_dev", "production"] = "local_dev"
+    registration_mode: Literal["open", "invite_only", "disabled"] = "open"
 
 
 class CsrfResponse(BaseModel):

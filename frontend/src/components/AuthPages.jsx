@@ -102,12 +102,12 @@ export function LoginPage({ onNavigate }) {
             {submitting ? "Signing in..." : "Sign In"}
           </Button>
 
-          {error && (
-            <Alert variant="error" className="mt-4">
-              {error}
-            </Alert>
-          )}
-        </form>
+            {error && (
+              <Alert variant="error" className="mt-4">
+                {error}
+              </Alert>
+            )}
+          </form>
 
         <p className="auth-switch">
           Need an account?{" "}
@@ -127,10 +127,11 @@ export function LoginPage({ onNavigate }) {
 }
 
 export function RegisterPage({ onNavigate }) {
-  const { authenticated, authMode, register } = useAuth();
+  const { authenticated, authMode, registrationMode, register } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [error, setError] = useState(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -177,10 +178,18 @@ export function RegisterPage({ onNavigate }) {
       setError("Passwords do not match.");
       return;
     }
+    if (registrationMode === "invite_only" && !inviteCode.trim()) {
+      setError("Please enter your invitation code.");
+      return;
+    }
 
     setSubmitting(true);
     try {
-      await register({ email: email.trim(), password });
+      await register({
+        email: email.trim(),
+        password,
+        inviteCode: inviteCode.trim() || undefined,
+      });
       onNavigate("/dashboard");
     } catch (err) {
       setError(err?.message || "Unable to create account.");
@@ -204,18 +213,54 @@ export function RegisterPage({ onNavigate }) {
           </Alert>
         )}
 
-        <form onSubmit={handleSubmit} noValidate>
-          <Input
-            id="register-email"
-            type="email"
-            label="Email Address"
-            autoComplete="email"
-            placeholder="you@example.com"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            disabled={submitting}
-            required
-          />
+        {registrationMode === "disabled" ? (
+          <Alert variant="info">
+            Public account registration is disabled in this demo. Anonymous URL shortening remains
+            available, or you can{" "}
+            <a
+              href="/login"
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate("/login");
+              }}
+            >
+              sign in with an existing account
+            </a>
+            .
+          </Alert>
+        ) : (
+          <form onSubmit={handleSubmit} noValidate>
+            {registrationMode === "invite_only" && (
+              <Alert variant="info">
+                Invite-only demo mode: enter a valid invitation code to create an account.
+              </Alert>
+            )}
+
+            <Input
+              id="register-email"
+              type="email"
+              label="Email Address"
+              autoComplete="email"
+              placeholder="you@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              disabled={submitting}
+              required
+            />
+
+            {registrationMode === "invite_only" && (
+              <Input
+                id="register-invite-code"
+                type="text"
+                label="Invitation Code"
+                autoComplete="off"
+                placeholder="Enter portfolio invitation code"
+                value={inviteCode}
+                onChange={(e) => setInviteCode(e.target.value)}
+                disabled={submitting}
+                required
+              />
+            )}
 
           <PasswordInput
             id="register-password"
@@ -264,12 +309,13 @@ export function RegisterPage({ onNavigate }) {
             {submitting ? "Creating account..." : "Create Account"}
           </Button>
 
-          {error && (
-            <Alert variant="error" className="mt-4">
-              {error}
-            </Alert>
-          )}
-        </form>
+            {error && (
+              <Alert variant="error" className="mt-4">
+                {error}
+              </Alert>
+            )}
+          </form>
+        )}
 
         <p className="auth-switch">
           Already have an account?{" "}

@@ -1,0 +1,325 @@
+from pathlib import Path
+import json
+import re
+import threading
+import time
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings
+from app.core.rate_limiter import extract_client_ip
+from app.main import create_app
+from app.workers.analytics_worker import AnalyticsWorker
+
+
+def test_cloud_settings_dsns_and_secret_redaction(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    cfg = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://shortener_app:testpass_a@ep-1.neon.tech/neondb?sslmode=require",
+        MIGRATION_DATABASE_URL="postgresql://neondb_owner:testpass_b@ep-1.neon.tech/neondb?sslmode=require",
+        WORKER_DATABASE_URL="postgresql://shortener_worker:testpass_c@ep-1.neon.tech/neondb?sslmode=require",
+        REDIS_URL="rediss://default:testpass_d@db.upstash.io:6379",
+        EDGE_PROXY_SECRET="e" * 24,
+        REGISTRATION_MODE="invite_only",
+        REGISTRATION_INVITE_CODE="i" * 16,
+    )
+    rendered = repr(cfg)
+    for secret in ("testpass_a", "testpass_b", "testpass_c", "testpass_d", "e" * 24, "i" * 16):
+        assert secret not in rendered
+
+    assert cfg.migration_conninfo.startswith("postgresql://neondb_owner:")
+    assert cfg.worker_database_conninfo.startswith("postgresql://shortener_worker:")
+    assert cfg.database_conninfo.startswith("postgresql://shortener_app:")
+
+
+@pytest.mark.parametrize(
+    "bad_cloud_cfg",
+    [
+        {"MIGRATION_DATABASE_URL": "mysql://u:p@host/db"},
+        {"WORKER_DATABASE_URL": "sqlite:///local.db"},
+        {"REGISTRATION_MODE": "invite_only", "REGISTRATION_INVITE_CODE": "short"},
+        {"REGISTRATION_MODE": "invite_only"},
+        {"REQUIRE_EDGE_PROXY_SECRET": True, "EDGE_PROXY_SECRET": "too-short"},
+        {"REQUIRE_EDGE_PROXY_SECRET": True},
+    ],
+)
+def test_cloud_settings_reject_invalid_modes(bad_cloud_cfg):
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+            REDIS_URL="redis://localhost:6379/0",
+            **bad_cloud_cfg,
+        )
+
+
+def _fake_request(peer_host: str, headers: dict[str, str]):
+    req = MagicMock()
+    req.client = MagicMock()
+    req.client.host = peer_host
+    req.headers = {k.lower(): v for k, v in headers.items()}
+    # Match Starlette case-insensitive Headers.get behavior
+    class _Headers(dict):
+        def get(self, key, default=None):
+            return super().get(key.lower(), default)
+
+    req.headers = _Headers({k.lower(): v for k, v in headers.items()})
+    req.state = MagicMock()
+    req.state.client_ip = None
+    return req
+
+
+def test_render_edge_ip_extraction_ignores_spoofable_headers(monkeypatch):
+    cloud_cfg = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="redis://localhost:6379/0",
+        PROXY_TRUST_MODE="render_edge",
+        TRUSTED_PROXY_CIDRS="10.0.0.0/8,127.0.0.1/32",
+        EDGE_PROXY_SECRET="e" * 24,
+    )
+    import app.core.rate_limiter as rl_mod
+
+    monkeypatch.setattr(rl_mod, "settings", cloud_cfg)
+
+    # Direct Render request with forged X-Real-IP & X-Vercel-Forwarded-For must use True-Client-IP
+    req_direct = _fake_request(
+        "10.20.1.5",
+        {
+            "True-Client-IP": "198.51.100.77",
+            "X-Real-IP": "9.9.9.9",
+            "X-Vercel-Forwarded-For": "8.8.8.8",
+            "X-Forwarded-For": "7.7.7.7, 198.51.100.77",
+        },
+    )
+    assert extract_client_ip(req_direct) == "198.51.100.77"
+
+    # Without True-Client-IP/CF-Connecting-IP, falls back to rightmost untrusted X-Forwarded-For
+    req_xff = _fake_request(
+        "10.20.1.5",
+        {
+            "X-Real-IP": "9.9.9.9",
+            "X-Forwarded-For": "1.1.1.1, 203.0.113.45, 10.20.1.5",
+        },
+    )
+    assert extract_client_ip(req_xff) == "203.0.113.45"
+
+    # Authenticated shared edge secret honors X-Vercel-Forwarded-For
+    req_edge = _fake_request(
+        "10.20.1.5",
+        {
+            "True-Client-IP": "76.76.21.99",
+            "X-Vercel-Forwarded-For": "198.51.100.99",
+            "X-Edge-Proxy-Secret": "e" * 24,
+        },
+    )
+    assert extract_client_ip(req_edge) == "198.51.100.99"
+
+    # Untrusted peer cannot spoof any forwarding header
+    req_untrusted = _fake_request(
+        "203.0.113.10",
+        {"True-Client-IP": "1.1.1.1", "X-Forwarded-For": "2.2.2.2"},
+    )
+    assert extract_client_ip(req_untrusted) == "203.0.113.10"
+
+
+def test_require_edge_proxy_secret_blocks_direct_api_but_allows_health(monkeypatch):
+    cloud_cfg = Settings(
+        _env_file=None,
+        APP_ENV="production",
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="redis://localhost:6379/0",
+        CSRF_SECRET_KEY="c" * 32,
+        ANALYTICS_HMAC_SECRET="h" * 32,
+        EDGE_PROXY_SECRET="s" * 32,
+        REQUIRE_EDGE_PROXY_SECRET=True,
+        METRICS_ENABLED=False,
+    )
+    import app.main as main_mod
+    import app.core.rate_limiter as rl_mod
+    import app.core.dependencies as deps_mod
+
+    monkeypatch.setattr(main_mod, "settings", cloud_cfg)
+    monkeypatch.setattr(rl_mod, "settings", cloud_cfg)
+    monkeypatch.setattr(deps_mod, "settings", cloud_cfg)
+    monkeypatch.setattr(main_mod, "open_db_pool", lambda: None)
+    monkeypatch.setattr(main_mod, "close_resources", lambda: None)
+
+    app = create_app()
+    edge_headers = {"X-Edge-Proxy-Secret": "s" * 32}
+    with TestClient(app) as client:
+        assert client.get("/live").status_code == 200
+        assert client.get("/metrics").status_code == 403
+        assert client.get("/metrics", headers=edge_headers).status_code == 404
+        blocked = client.get("/api/v1/auth/me")
+        assert blocked.status_code == 403
+        assert client.get("/api/v1/auth/me", headers=edge_headers).status_code == 200
+
+
+def test_registration_modes_disabled_and_invite_only(monkeypatch):
+    import app.api.v1.auth as auth_api
+    import app.core.dependencies as deps_mod
+    import app.core.rate_limiter as rl_mod
+    import app.main as main_mod
+
+    monkeypatch.setattr(rl_mod, "enforce_rate_limit", lambda *a, **k: None)
+    monkeypatch.setattr(main_mod, "open_db_pool", lambda: None)
+    monkeypatch.setattr(main_mod, "close_resources", lambda: None)
+
+    disabled_cfg = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="redis://localhost:6379/0",
+        CSRF_SECRET_KEY="u" * 32,
+        REGISTRATION_MODE="disabled",
+    )
+    monkeypatch.setattr(auth_api, "settings", disabled_cfg)
+    monkeypatch.setattr(deps_mod, "settings", disabled_cfg)
+    monkeypatch.setattr(main_mod, "settings", disabled_cfg)
+
+    with TestClient(create_app()) as client:
+        me_resp = client.get("/api/v1/auth/me")
+        assert me_resp.status_code == 200
+        assert me_resp.json()["registration_mode"] == "disabled"
+        csrf = me_resp.json()["csrf_token"]
+        reg_resp = client.post(
+            "/api/v1/auth/register",
+            json={"email": "reviewer@example.com", "password": "VeryStrongPassword123!"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert reg_resp.status_code == 403
+
+    invite_cfg = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://u:p@localhost:5432/test_db",
+        REDIS_URL="redis://localhost:6379/0",
+        CSRF_SECRET_KEY="u" * 32,
+        REGISTRATION_MODE="invite_only",
+        REGISTRATION_INVITE_CODE="i" * 16,
+    )
+    monkeypatch.setattr(auth_api, "settings", invite_cfg)
+    monkeypatch.setattr(deps_mod, "settings", invite_cfg)
+    monkeypatch.setattr(main_mod, "settings", invite_cfg)
+
+    with TestClient(create_app()) as client:
+        me_resp = client.get("/api/v1/auth/me")
+        assert me_resp.json()["registration_mode"] == "invite_only"
+        csrf = me_resp.json()["csrf_token"]
+
+        wrong = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "reviewer@example.com",
+                "password": "VeryStrongPassword123!",
+                "invite_code": "wrong-code",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert wrong.status_code == 403
+
+
+def test_embedded_analytics_worker_event_driven_and_stops_cleanly(monkeypatch):
+    from app.services.analytics_ingest import notify_analytics_consumer
+
+    worker = AnalyticsWorker(
+        db_conninfo="postgresql://u:p@localhost:5432/test_db",
+        analytics_redis_url="redis://localhost:6379/0",
+        idle_poll_seconds=60.0,
+        backlog_metrics_enabled=False,
+    )
+    process_calls: list[tuple[int, bool]] = []
+    backlog_calls = 0
+
+    monkeypatch.setattr(worker, "ensure_group", lambda: None)
+
+    def _fake_process_once(*, block_ms: int = 1000, reclaim_pending: bool = True) -> int:
+        process_calls.append((block_ms, reclaim_pending))
+        return 0
+
+    def _fake_refresh(*, force: bool = False) -> None:
+        nonlocal backlog_calls
+        backlog_calls += 1
+
+    monkeypatch.setattr(worker, "process_once", _fake_process_once)
+    monkeypatch.setattr(worker, "maybe_prune_retention", lambda *, force=False: 0)
+    monkeypatch.setattr(worker, "refresh_backlog_metrics", _fake_refresh)
+    monkeypatch.setattr(worker, "close", lambda: None)
+
+    t = threading.Thread(target=worker.run_embedded_loop, daemon=True)
+    t.start()
+    time.sleep(0.08)
+    # Waking via event triggers exactly one additional drain without 60s wait
+    notify_analytics_consumer()
+    time.sleep(0.08)
+    worker.request_stop()
+    t.join(timeout=2.0)
+
+    assert not t.is_alive()
+    assert process_calls[0] == (0, True)
+    assert len(process_calls) >= 2
+    assert backlog_calls == 0
+
+
+def test_vercel_and_render_manifests_enforce_security_and_route_precedence(tmp_path):
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[2]
+    vercel_path = repo_root / "frontend" / "vercel.json"
+    render_path = repo_root / "render.yaml"
+    helper_path = repo_root / "scripts" / "init_cloud_env.py"
+    if not vercel_path.exists():
+        pytest.skip("Repository root manifests are not mounted inside backend-only test image.")
+
+    vercel = json.loads(vercel_path.read_text(encoding="utf-8"))
+
+    headers_by_source = {
+        block["source"]: {h["key"]: h["value"] for h in block["headers"]}
+        for block in vercel["headers"]
+    }
+    csp = headers_by_source["/(.*)"]["Content-Security-Policy"]
+    assert "unsafe-inline" not in csp
+    assert "unsafe-eval" not in csp
+    assert "connect-src 'self'" in csp
+    assert headers_by_source["/(.*)"]["X-Frame-Options"] == "DENY"
+    assert "no-store" in headers_by_source["/api/(.*)"]["Cache-Control"]
+    assert "immutable" in headers_by_source["/assets/(.*)"]["Cache-Control"]
+
+    rewrites = vercel["rewrites"]
+    assert rewrites[-1] == {"source": "/(.*)", "destination": "/index.html"}
+    code_rule = next(r for r in rewrites if r["source"].startswith("/:code("))
+    inner = code_rule["source"][len("/:code("):-1]
+    pattern = re.compile(f"^/{inner}$")
+
+    for short in ("AbC1234", "my-alias", "apisauce", "login-demo", "healthcheck"):
+        assert pattern.fullmatch(f"/{short}"), f"Expected short code /{short} to proxy to backend"
+
+    for reserved in ("/api", "/login", "/register", "/dashboard", "/links", "/analytics", "/account", "/settings", "/health", "/ready", "/live", "/metrics", "/docs", "/robots.txt", "/assets/app.js"):
+        assert not pattern.fullmatch(reserved), f"Reserved path {reserved} must not match short-code rewrite"
+
+    render_text = render_path.read_text(encoding="utf-8")
+    assert "plan: free" in render_text
+    assert "METRICS_ENABLED" in render_text
+    assert "PROXY_TRUST_MODE" in render_text
+    assert "REGISTRATION_MODE" in render_text
+
+    spec = importlib.util.spec_from_file_location("init_cloud_env", helper_path)
+    helper = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(helper)
+
+    tmp_vercel = tmp_path / "vercel.json"
+    tmp_vercel.write_text(vercel_path.read_text(encoding="utf-8"), encoding="utf-8")
+    updated_count = helper.update_vercel_backend_origin(tmp_vercel, "https://demo-api.onrender.com/")
+    assert updated_count >= 5
+    assert "https://demo-api.onrender.com/api/:path*" in tmp_vercel.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        helper.update_vercel_backend_origin(tmp_vercel, "http://insecure.onrender.com")
+
+    secrets_dict = helper.generate_cloud_secrets()
+    assert len(secrets_dict["CSRF_SECRET_KEY"]) >= 32
+    assert len(secrets_dict["ANALYTICS_HMAC_SECRET"]) >= 32
+    assert secrets_dict["CSRF_SECRET_KEY"] != secrets_dict["ANALYTICS_HMAC_SECRET"]

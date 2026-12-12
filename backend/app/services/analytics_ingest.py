@@ -25,6 +25,22 @@ _metrics_lock = threading.Lock()
 _dropped_events_count = 0
 _enqueued_events_count = 0
 _pending_tasks_count = 0
+_ingest_wakeup_event = threading.Event()
+
+
+def notify_analytics_consumer() -> None:
+    """Wake up an embedded analytics consumer without idle polling."""
+    _ingest_wakeup_event.set()
+
+
+def clear_analytics_wakeup() -> None:
+    """Clear any pending wakeup flag before draining the analytics stream."""
+    _ingest_wakeup_event.clear()
+
+
+def wait_for_analytics_event(timeout_seconds: float) -> bool:
+    """Wait until a click event arrives (or stop signal fires) up to timeout_seconds."""
+    return _ingest_wakeup_event.wait(timeout=max(0.05, timeout_seconds))
 
 
 def get_ingest_counters() -> dict[str, int]:
@@ -138,6 +154,7 @@ def submit_click_snapshot(snapshot: ClickEventSnapshot) -> bool:
         )
         _record_enqueue(True)
         ANALYTICS_INGEST_EVENTS_TOTAL.labels(outcome="queued").inc()
+        notify_analytics_consumer()
         return True
     except Exception as exc:
         _record_enqueue(False)

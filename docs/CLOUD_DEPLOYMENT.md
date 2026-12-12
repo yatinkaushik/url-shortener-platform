@@ -1,0 +1,82 @@
+# Free Cloud Deployment Guide (Portfolio Deployment — ₹0)
+
+This guide documents deploying the **URL Shortener Platform** across four zero-cost cloud services without altering the local Docker Compose deployment (`docker-compose.yml`, port `8081`) or local Prometheus/Grafana monitoring stack.
+
+---
+
+## 1. Free-Tier Architecture & Provider Compatibility Audit
+
+| Component | Provider / Plan | Verified Free-Tier Limits | Compatibility & Adaptation Notes |
+|---|---|---|---|
+| **Frontend (React + Vite)** | **Vercel Hobby** | `100 GB/mo` transfer, `1M` CDN requests/mo, `2,048` routes/deployment, automatic HTTPS | Configured in [frontend/vercel.json](../frontend/vercel.json) with strict CSP, `no-store` on `/api/*`, immutable cache on `/assets/*`, short-code rewrites, and SPA fallback (`/(.*) -> /index.html`). |
+| **Backend API + Consumer** | **Render Free Web Service** | `512 MB` RAM, `0.1` vCPU, `750` instance hrs/mo, ephemeral FS, sleeps after `15 min` idle (~`30–60s` cold start) | Reuses hardened `python:3.14-alpine` [backend/Dockerfile](../backend/Dockerfile) (`0` HIGH/CRITICAL Trivy findings). Binds `0.0.0.0:$PORT` with `UVICORN_WORKERS=1`, smaller pools (`5 + 2` max conns), and pre-start migrations before Uvicorn starts (`preDeployCommand` is paid-only on Render). |
+| **PostgreSQL** | **Neon Free** | PostgreSQL `14–18` (use PG `17`), `1 GB` storage, `100 CU-hr/mo`, auto-suspends after `5 min` idle (`0.5–2s` wake) | Supports TLS (`?sslmode=require`). Uses direct non-pooled DSN for `MIGRATION_DATABASE_URL` (`pg_advisory_lock` compatible), provisions least-privilege `shortener_app` & `shortener_worker` roles automatically, and skips `pg_monitor` (`MONITOR_DB_USER` unset). |
+| **Redis (TLS)** | **Upstash Free** | **1 database/account**, `250 MB` RAM, **`500,000` commands/mo**, `10 GB/mo`, TLS (`rediss://`), supports Lua & `XAUTOCLAIM` | Single Upstash DB shared safely via non-overlapping prefixes (`url:*`, `ratelimit:*`, `analytics:*`). Local 1s/2s worker polling would burn ~8.1M cmds/mo; replaced in cloud by event-driven `run_embedded_loop()` (`ANALYTICS_BACKLOG_METRICS_ENABLED=false`, `ANALYTICS_WORKER_POLL_INTERVAL_SECONDS=300`). |
+| **Observability** | **Local Only** | Prometheus & Grafana kept local | `METRICS_ENABLED=false` returns `404` on `/metrics` publicly in cloud; Grafana & Prometheus remain in `docker-compose.yml --profile monitoring`. |
+
+> **Important Email Verification Constraint (₹0 / No Custom Domain):** Free HTTPS transactional email APIs (e.g., Resend Free: `3,000` emails/month, `100`/day) require DNS verification (DKIM/SPF) on a custom domain before sending emails to arbitrary recipients. Since free provider subdomains (`*.vercel.app`, `*.onrender.com`) do not provide custom DNS control, cloud mode defaults to **`REGISTRATION_MODE=invite_only`** (or **`disabled`**) so public visitors cannot create unverified accounts while portfolio reviewers can test account dashboards cleanly with an invitation code.
+
+---
+
+## 2. Cloud Runtime Security & Architecture Decisions
+
+1. **Trusted Proxy Handling (`PROXY_TRUST_MODE=render_edge`):**
+   - When deployed behind Render (`cloudflare` edge), `rate_limiter.py` ignores forgeable `X-Real-IP` / `X-Vercel-Forwarded-For` headers from untrusted callers and prioritizes Render/Cloudflare's edge-overwritten `True-Client-IP` / `CF-Connecting-IP`, falling back to the rightmost untrusted `X-Forwarded-For` hop.
+   - **Trade-off with static `vercel.json` rewrites:** Traffic flowing `User -> Vercel -> Render` reaches Render from Vercel's regional PoP egress IP. Without upgrading to a server-side proxy middleware injecting `X-Edge-Proxy-Secret`, visitors sharing the same Vercel regional PoP share that PoP's edge rate-limit bucket rather than allowing spoofable forwarding headers from direct callers. Optional `EDGE_PROXY_SECRET` + `REQUIRE_EDGE_PROXY_SECRET=true` is implemented in the backend for future edge-middleware hardening.
+2. **Same-Origin Cookies & CSRF:**
+   - All frontend API calls go same-origin through `https://<your-app>.vercel.app/api/...` (`VITE_API_BASE_URL` empty).
+   - Backend sets `HttpOnly; Secure; SameSite=Lax` cookies with **no `Domain` attribute**, binding sessions strictly to your Vercel origin. `/api/(.*)` responses return `Cache-Control: no-store, no-cache, must-revalidate, private` from both FastAPI and `vercel.json`.
+   - Public `/metrics`, `/docs`, `/redoc`, and `/openapi.json` are disabled (`404`).
+3. **Database Least Privilege (`shortener_app` & `shortener_worker`):**
+   - `MIGRATION_DATABASE_URL` (`neondb_owner`) runs migrations `0001`–`0006` on startup (`RUN_MIGRATIONS_BEFORE_START=true`) and creates/reconciles `shortener_app` (runtime API/auth, read-only on `click_events`, no `DELETE` on `urls`) and `shortener_worker` (`click_events` `SELECT, INSERT, DELETE` only, zero access to `users` or `user_sessions`).
+   - Backend HTTP handlers connect strictly via `DATABASE_URL` (`shortener_app`); the single supervised embedded consumer uses `WORKER_DATABASE_URL` (`shortener_worker`).
+   - Never migrate or import existing local PostgreSQL records/backups into Neon. Start with a completely fresh cloud database.
+4. **Upstash Quota-Safe Embedded Analytics (`EMBEDDED_ANALYTICS_WORKER_ENABLED=true`):**
+   - Starts strictly **once** in `main.py` lifespan when `UVICORN_WORKERS=1`.
+   - Reclaims any unacknowledged Redis Stream pending messages on startup (`XAUTOCLAIM` + `XREADGROUP`), then blocks in Python on an in-process wakeup `threading.Event` signaled upon redirect clicks (with a 300s fallback check) — consuming **~0 idle Upstash commands** instead of ~8.1M/month.
+   - **Graceful fallback (Reduced Demo Mode):** If you ever wish to disable analytics completely, set `ANALYTICS_ENABLED=false` and `EMBEDDED_ANALYTICS_WORKER_ENABLED=false`; shortening, redirection, QR generation, and authentication remain 100% functional.
+
+---
+
+## 3. Complete Environment Variable Reference
+
+See [cloud.env.example](../cloud.env.example) for a template with placeholders only. You can generate fresh cryptographic secrets locally with:
+
+```powershell
+python scripts/init_cloud_env.py --generate-secrets
+```
+
+| Variable | Provider / Source | Set On | Purpose |
+|---|---|---|---|
+| `MIGRATION_DATABASE_URL` | **Neon** (Direct owner connection string, `?sslmode=require`) | Render | Runs `0001`–`0006` migrations & provisions roles before Uvicorn binds `$PORT` |
+| `POSTGRES_DB` | **Neon** (default `neondb`) | Render | Target database name for role grants |
+| `APP_DB_USER` / `APP_DB_PASSWORD` | Operator-chosen strong password | Render | Least-privilege runtime PostgreSQL role (`shortener_app`) |
+| `DATABASE_URL` | Derived from Neon host + `shortener_app` + `APP_DB_PASSWORD` (`?sslmode=require`) | Render | Runtime backend DB pool DSN |
+| `WORKER_DB_USER` / `WORKER_DB_PASSWORD` | Operator-chosen distinct strong password | Render | Least-privilege analytics worker role (`shortener_worker`) |
+| `WORKER_DATABASE_URL` | Derived from Neon host + `shortener_worker` + `WORKER_DB_PASSWORD` (`?sslmode=require`) | Render | Embedded consumer PostgreSQL DSN |
+| `REDIS_URL` | **Upstash** (`rediss://default:<token>@<endpoint>.upstash.io:6379`) | Render | Single TLS Redis instance for cache, Lua rate limiting, and stream ingestion |
+| `SHORT_BASE_URL` | **Vercel** (`https://<your-app>.vercel.app`) | Render | Public base URL embedded into shortened links and origin checks |
+| `CORS_ORIGINS` | **Vercel** (`https://<your-app>.vercel.app`) | Render | Explicit HTTPS origin allowlist |
+| `CSRF_SECRET_KEY` | Render `generateValue` or `init_cloud_env.py` (`>=32` chars) | Render | HMAC signing key for pre-login & session-bound CSRF tokens |
+| `ANALYTICS_HMAC_SECRET` | Render `generateValue` or `init_cloud_env.py` (distinct `>=32` chars) | Render | Daily rotated HMAC secret for pseudonymous visitor hashing |
+| `REGISTRATION_MODE` | `render.yaml` (`invite_only` or `disabled`) | Render | Prevents drive-by unverified account creation |
+| `REGISTRATION_INVITE_CODE` | Operator-generated (`>=8` chars) | Render | Invite code shared with portfolio reviewers when `REGISTRATION_MODE=invite_only` |
+| `PORT` | **Render** (injected automatically) | Render | Dynamic container listen port |
+| `VITE_API_BASE_URL` | Leave **unset / empty** | Vercel | Keeps frontend API requests same-origin via `vercel.json` rewrites |
+
+---
+
+## 4. Known Free-Tier Limitations
+
+- **Cold starts:** After 15 minutes of inactivity, Render spins the backend down (`~30–60s` first-request wake time). Neon may also suspend compute after 5 minutes of inactivity (`~0.5–2s` wake). Do **not** configure artificial keep-alive pingers, which violate fair-use intent and consume monthly hours/commands.
+- **500k Upstash command ceiling:** Monitor Upstash dashboard usage periodically; set `ANALYTICS_ENABLED=false` + `EMBEDDED_ANALYTICS_WORKER_ENABLED=false` if traffic grows unexpectedly.
+- **No public Prometheus/Grafana:** Observability stack runs locally only via Docker Compose `--profile monitoring`.
+- **Single-process consumer:** `UVICORN_WORKERS` must remain `1` while `EMBEDDED_ANALYTICS_WORKER_ENABLED=true`.
+
+---
+
+## 5. Rollback Instructions
+
+1. **Disable analytics only (keep shortening/auth live):** Set `ANALYTICS_ENABLED=false` and `EMBEDDED_ANALYTICS_WORKER_ENABLED=false` in Render Dashboard -> Environment -> Save & redeploy.
+2. **Disable public registration immediately:** Set `REGISTRATION_MODE=disabled` in Render Dashboard.
+3. **Revert code / redeploy previous working revision:** Use Render Dashboard **Manual Deploy -> Deploy specific commit**, Vercel Dashboard **Deployments -> Instant Rollback**, or delete the `deploy/free-cloud` deployments and leave `main` (`v1.0.0`) cleanly unaffected.

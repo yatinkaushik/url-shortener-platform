@@ -1,3 +1,4 @@
+import hmac
 import ipaddress
 import logging
 from typing import Optional
@@ -38,6 +39,17 @@ def _normalize_ip(raw: str) -> Optional[str]:
     return str(ip)
 
 
+def edge_proxy_verified(request: Request) -> bool:
+    """Constant-time validation of optional shared secret injected by a trusted upstream edge proxy."""
+    expected = (settings.EDGE_PROXY_SECRET or "").strip()
+    if not expected:
+        return False
+    supplied = (request.headers.get("X-Edge-Proxy-Secret") or "").strip()
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
 def _resolve_and_cache_ip(request: Request) -> str:
     peer_raw = request.client.host if request.client and request.client.host else ""
     peer_ip = _normalize_ip(peer_raw)
@@ -48,22 +60,51 @@ def _resolve_and_cache_ip(request: Request) -> str:
         is_trusted_proxy = any(peer_addr in net for net in settings.trusted_proxy_networks)
 
     resolved = peer_ip or "unknown"
-    if is_trusted_proxy:
-        x_real_ip = request.headers.get("X-Real-IP")
-        if x_real_ip:
-            normalized = _normalize_ip(x_real_ip)
-            if normalized:
-                resolved = normalized
-                return resolved
+    if not is_trusted_proxy:
+        return resolved
+
+    # When an explicit shared edge-proxy secret matches, honor verified Vercel forwarding headers.
+    if edge_proxy_verified(request):
+        for hdr_name in ("X-Vercel-Forwarded-For", "X-Real-IP"):
+            raw_val = request.headers.get(hdr_name)
+            if raw_val:
+                normalized = _normalize_ip(raw_val)
+                if normalized:
+                    return normalized
+
+    if settings.PROXY_TRUST_MODE == "render_edge":
+        # On Render, Cloudflare/Render edge overwrites True-Client-IP and CF-Connecting-IP;
+        # ignore raw X-Real-IP / X-Vercel-Forwarded-For which direct callers could otherwise spoof.
+        for hdr_name in ("True-Client-IP", "CF-Connecting-IP"):
+            raw_val = request.headers.get(hdr_name)
+            if raw_val:
+                normalized = _normalize_ip(raw_val)
+                if normalized:
+                    return normalized
 
         x_forwarded_for = request.headers.get("X-Forwarded-For")
         if x_forwarded_for:
-            # Take the rightmost non-empty entry (closest to trusted gateway)
             for entry in reversed(x_forwarded_for.split(",")):
                 normalized = _normalize_ip(entry)
                 if normalized:
-                    resolved = normalized
-                    return resolved
+                    addr = ipaddress.ip_address(normalized)
+                    if not any(addr in net for net in settings.trusted_proxy_networks):
+                        return normalized
+        return resolved
+
+    # Default local Nginx gateway mode: Nginx strips and sets X-Real-IP / X-Forwarded-For.
+    x_real_ip = request.headers.get("X-Real-IP")
+    if x_real_ip:
+        normalized = _normalize_ip(x_real_ip)
+        if normalized:
+            return normalized
+
+    x_forwarded_for = request.headers.get("X-Forwarded-For")
+    if x_forwarded_for:
+        for entry in reversed(x_forwarded_for.split(",")):
+            normalized = _normalize_ip(entry)
+            if normalized:
+                return normalized
 
     return resolved
 
