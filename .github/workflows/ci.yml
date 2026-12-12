@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
           cache: pip
@@ -53,8 +53,8 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
           cache: npm
@@ -75,21 +75,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Validate Prometheus config, rules, and alert unit tests
         run: |
           docker run --rm --entrypoint /bin/promtool \
             -v "${PWD}/infrastructure/monitoring/prometheus:/etc/prometheus:ro" \
             -v "${PWD}/tests/prometheus:/tests:ro" \
-            prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+            prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c check config /etc/prometheus/prometheus.yml
           docker run --rm --entrypoint /bin/promtool \
             -v "${PWD}/infrastructure/monitoring/prometheus:/etc/prometheus:ro" \
-            prom/prometheus:v3.2.1 check rules /etc/prometheus/alerts.yml
+            prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c check rules /etc/prometheus/alerts.yml
           docker run --rm --entrypoint /bin/promtool \
             -v "${PWD}/infrastructure/monitoring/prometheus:/etc/prometheus:ro" \
             -v "${PWD}/tests/prometheus:/tests:ro" \
-            prom/prometheus:v3.2.1 test rules /tests/alerts.test.yml
-      - uses: actions/setup-python@v5
+            prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c test rules /tests/alerts.test.yml
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
       - name: Validate Grafana dashboards JSON & provisioning YAML
@@ -112,10 +112,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
       - name: Verify no sensitive artifacts are tracked
@@ -147,8 +147,8 @@ jobs:
     needs: [backend-quality, frontend-quality, monitoring-validation, repository-security]
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
       - name: Start isolated test + monitoring stack
@@ -176,8 +176,8 @@ jobs:
     needs: [repository-security]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
       - name: Export clean tracked archive & boot fresh stack on port 18082

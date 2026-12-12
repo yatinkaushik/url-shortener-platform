@@ -6,7 +6,7 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine3.25@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     container_name: url-shortener-postgres
     restart: unless-stopped
     logging: *default-logging
@@ -31,7 +31,7 @@ services:
       - shortener_network
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f
     container_name: url-shortener-redis
     restart: unless-stopped
     command:
@@ -57,7 +57,7 @@ services:
       - shortener_network
 
   redis-ratelimit:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f
     container_name: url-shortener-redis-ratelimit
     restart: unless-stopped
     command:
@@ -83,7 +83,7 @@ services:
       - shortener_network
 
   redis-analytics:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f
     container_name: url-shortener-redis-analytics
     restart: unless-stopped
     command:
@@ -283,7 +283,7 @@ services:
       - shortener_network
 
   nginx:
-    image: nginx:alpine
+    image: nginx:1.31.11-alpine-slim@sha256:16e1ee2677b0d3bd86f318c5d92e53e77fd84ee60a51313f712b805367059865
     container_name: url-shortener-gateway
     restart: unless-stopped
     ports:
@@ -317,7 +317,7 @@ services:
       - shortener_network
 
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:v0.17.1
+    image: prometheuscommunity/postgres-exporter:v0.21.1@sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7
     container_name: url-shortener-postgres-exporter
     profiles: ["monitoring"]
     restart: unless-stopped
@@ -341,7 +341,7 @@ services:
       - shortener_network
 
   redis-exporter:
-    image: oliver006/redis_exporter:v1.69.0-alpine
+    image: oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
     container_name: url-shortener-redis-exporter
     profiles: ["monitoring"]
     restart: unless-stopped
@@ -364,7 +364,7 @@ services:
       - shortener_network
 
   prometheus:
-    image: prom/prometheus:v3.2.1
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     container_name: url-shortener-prometheus
     profiles: ["monitoring"]
     restart: unless-stopped
@@ -404,7 +404,7 @@ services:
       - shortener_network
 
   grafana:
-    image: grafana/grafana:11.5.2
+    image: grafana/grafana:11.6.16@sha256:d67af92050b8d93b393dc741864752a69c9da1ffa39c1bb9af49ad5d9e47d2c3
     container_name: url-shortener-grafana
     profiles: ["monitoring"]
     restart: unless-stopped

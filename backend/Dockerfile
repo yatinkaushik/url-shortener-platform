@@ -1,4 +1,4 @@
-FROM python:3.14-slim AS base
+FROM python:3.14-alpine@sha256:fc403c2c50f4565c87acd31ec1c134cd3bbd7819a35f3018307515d7ed1f6c86 AS base
 
 WORKDIR /app
 
@@ -6,8 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app
 
-RUN groupadd --system --gid 10001 appuser \
-    && useradd --system --uid 10001 --gid appuser --no-create-home --shell /sbin/nologin appuser
+RUN addgroup -S -g 10001 appuser \
+    && adduser -S -u 10001 -G appuser -H -s /sbin/nologin appuser
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -25,6 +25,11 @@ COPY tests/ ./tests/
 CMD ["pytest", "-v"]
 
 FROM base AS runtime
+
+# Remove package manager and ensurepip wheels from immutable runtime image
+# (eliminates vendored setuptools CVE-2025-47273 and runtime pip surface).
+RUN python -m pip uninstall -y pip \
+    && rm -rf /usr/local/lib/python3.14/ensurepip
 
 USER 10001:10001
 

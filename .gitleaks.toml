@@ -3,18 +3,16 @@ title = "URL Shortener Gitleaks Policy"
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Explicit non-production synthetic placeholder strings used strictly in .env.example, docker-compose defaults, and isolated test fixtures"
-regexes = [
-  '''isolated-test-[a-z0-9-]+''',
-  '''dev-local-[a-z0-9-]+''',
-  '''change_me_[a-z0-9_]+''',
-  '''TestGrafanaPassword123''',
-  '''BenchSynthUser-2026!''',
-]
-paths = [
-  '''^\.env\.example$''',
-  '''^docker-compose\.yml$''',
-  '''^tests/''',
-  '''^backend/tests/''',
-]
+[[rules]]
+id = "generic-api-key"
+
+  [[rules.allowlists]]
+  description = "Allowlist strictly the synthetic isolated test CSRF placeholder in tests/docker-compose.test.yml and its historical audit quote in PHASE_10_REPORT.md"
+  condition = "AND"
+  paths = [
+    '''^(?:tests/docker-compose\.test\.yml|PHASE_10_REPORT\.md)$''',
+  ]
+  regexTarget = "secret"
+  regexes = [
+    '''^isolated-test-csrf-secret-key-at-least-32-bytes$''',
+  ]

@@ -1,6 +1,6 @@
 services:
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:v0.17.1
+    image: prometheuscommunity/postgres-exporter:v0.21.1@sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7
     environment:
       DATA_SOURCE_URI: "postgres:5432/test_db?sslmode=disable"
       DATA_SOURCE_USER: "test_monitor"
@@ -20,7 +20,7 @@ services:
       - test_net
 
   redis-exporter:
-    image: oliver006/redis_exporter:v1.69.0-alpine
+    image: oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
     command: ["--redis.addr="]
     depends_on:
       redis:
@@ -39,7 +39,7 @@ services:
       - test_net
 
   prometheus:
-    image: prom/prometheus:v3.2.1
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
@@ -73,7 +73,7 @@ services:
       - test_net
 
   grafana:
-    image: grafana/grafana:11.5.2
+    image: grafana/grafana:11.6.16@sha256:d67af92050b8d93b393dc741864752a69c9da1ffa39c1bb9af49ad5d9e47d2c3
     ports:
       - "127.0.0.1:13000:3000"
     environment:

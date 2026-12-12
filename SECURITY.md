@@ -105,3 +105,43 @@ This service returns HTTP `302 Found` with a `Location` header; **the backend ne
 - **Local Development:** Bound strictly to `127.0.0.1:8081` (`gateway`), `127.0.0.1:9090` (`prometheus`), and `127.0.0.1:3000` (`grafana`, auth enabled, anonymous access disabled); `postgres` and `redis` ports are not published to the host; `/metrics` and `/internal/` return `404` on the public gateway; no Docker socket mount or privileged monitoring container is used; `.env` remains local and gitignored.
 - **Future Public Deployment:** Requires HTTPS termination with HSTS (`docker-compose.prod.yml` + `nginx/nginx.prod.conf`), a real-IP trusted-CDN configuration, Redis password/ACL (`REDIS_URL` with auth), keeping Prometheus/Grafana/exporters on an internal VPN/management network rather than public ingress, external WAF/DDoS protection, email verification/account recovery, and phishing/malware URL reputation checks.
 - **Vulnerability Disclosure & Governance:** Because this is a pre-release portfolio engineering repository with no hosted public service or chosen open-source license yet, no external security-contact email is published; security concerns should be reported through repository governance channels once published.
+
+---
+
+## 6. Supply-Chain Hardening, Worker Concurrency Bounds & Container Vulnerability Posture
+
+Verified at the final security review (baseline commit `280ed0f`):
+
+### 6.1 Supply-Chain & CI/CD Controls
+- **Immutable Container Digest Pinning:** All runtime, test, database, Redis, and monitoring images in [docker-compose.yml](docker-compose.yml), [tests/docker-compose.test.yml](tests/docker-compose.test.yml), [tests/docker-compose.monitoring.test.yml](tests/docker-compose.monitoring.test.yml), [backend/Dockerfile](backend/Dockerfile), [frontend/Dockerfile](frontend/Dockerfile), and [.github/workflows/ci.yml](.github/workflows/ci.yml) are pinned to verified immutable `sha256` digests.
+- **Immutable GitHub Actions SHAs:** All 12 `uses:` entries in [.github/workflows/ci.yml](.github/workflows/ci.yml) pin verified 40-character commit SHAs (`actions/checkout`, `actions/setup-python`, `actions/setup-node`).
+- **Runtime Image Stripping (`backend/Dockerfile`):** Removed `pip` and Python's `/usr/local/lib/python3.14/ensurepip` wheel bundle from the immutable `runtime` stage, eliminating `CVE-2025-47273` (`setuptools 70.3.0` vendored inside `pip`) and preventing runtime package mutation while retaining `pip` only in the `test` stage.
+- **Strict Gitleaks Allowlisting ([.gitleaks.toml](.gitleaks.toml)):** Uses `[[rules.allowlists]]` on rule `generic-api-key` with `condition = "AND"` scoped strictly to `^isolated-test-csrf-secret-key-at-least-32-bytes$` inside `tests/docker-compose.test.yml` and `PHASE_10_REPORT.md` — verified across all Git commits (`no leaks found`) and negatively tested against non-allowlisted paths (`exit 1`).
+- **Dependency Audits:** `pip-audit -r backend/requirements.txt` (`0` advisories), `pip-audit -r backend/requirements-dev.txt` (`0` advisories), `npm audit --omit=dev` (`0` vulnerabilities), and `npm audit` (`0` vulnerabilities).
+
+### 6.2 Per-Process vs. Global Analytics & Concurrency Limits (`UVICORN_WORKERS=2`)
+Uvicorn spawns `2` independent worker OS processes inside `url-shortener-backend`. Limits enforced via in-process Python primitives apply per worker rather than cluster-wide:
+
+| Mechanism | Source Definition | Per-Process Limit | Effective Global Cap (`UVICORN_WORKERS=2`) | Scope & Behavior |
+|---|---|---:|---:|---|
+| Analytics Query Admission (`_adm_sem`) | `backend/app/services/analytics_query.py` (`BoundedSemaphore`) | `2` (`ANALYTICS_MAX_CONCURRENT_QUERIES`) | **`4` concurrent queries** | Per-process semaphore; excess requests wait up to `2.0s` then return HTTP `503` (`Retry-After: 2`) |
+| Analytics PostgreSQL Pool (`analytics_db_pool`) | `backend/app/db/connection.py` | `1`–`4` conns (`ANALYTICS_DB_POOL_MAX_SIZE`) | **`8` DB connections** | Isolated per-worker pool (`statement_timeout=3000ms`) preventing analytics bursts from starving redirects/auth |
+| Primary PostgreSQL Pool (`db_pool`) | `backend/app/db/connection.py` | `2`–`12` conns (`DB_POOL_MAX_SIZE`) | **`24` DB connections** | Separate per-worker core pool serving URL creation, redirects, sessions, and CRUD |
+| Background Ingestion Queue (`MAX_PENDING_INGEST_TASKS`) | `backend/app/services/analytics_ingest.py` | `2,000` tasks | **`4,000` queued tasks** | Per-worker in-process Starlette `BackgroundTasks` cap (`multiprocess_mode="livesum"` gauge) |
+| Rate Limiter & Stream Ingestion | `backend/app/core/rate_limiter.py`, `analytics_ingest.py` | Timeout `2.0s` / `0.35s` | **Global (`1` shared Redis each)** | `redis-ratelimit` enforces limits globally across workers; `ANALYTICS_STREAM_MAXLEN=50,000` bounds `redis-analytics` globally |
+
+### 6.3 Container Vulnerability Comparison (Trivy `0.59.1`, `HIGH` / `CRITICAL`)
+
+| Runtime Image | Before (`H` / `C`) | Hardened Image | After (`H` / `C`) | Unresolved Findings, Exposure & Mitigation |
+|---|---:|---|---:|---|
+| `url-shortener-backend` | `48` / `0` | `python:3.14-alpine` (`pip`/`ensurepip` removed) | **`0` / `0`** | Eliminated all `47` unfixed Debian 13 OS CVEs + `setuptools` (`CVE-2025-47273`) |
+| `url-shortener-analytics-worker` | `48` / `0` | `python:3.14-alpine` (`pip`/`ensurepip` removed) | **`0` / `0`** | Same hardened image; non-root `10001:10001`, `read_only`, internal network only |
+| `url-shortener-frontend` | `17` / `0` | `nginx:1.31.11-alpine-slim` + `apk upgrade` | **`0` / `0`** | Static bundle served read-only as UID `101:101` |
+| `nginx` gateway | `17` / `0` | `nginx:1.31.11-alpine-slim` | **`3` / `0`** | `3` HIGH (`CVE-2026-140044` BusyBox `httpd` `1.37.0-r31 -> r32`); BusyBox `httpd` is never executed (static `nginx` entrypoint only) |
+| `postgres` | `58` / `1` | `postgres:17.12-alpine3.25` | **`25` / `1`** | Eliminated all `33` Alpine OS CVEs; `25H / 1C` (`CVE-2025-68121`) reside in upstream `gosu` (`stdlib v1.24.6`), which executes locally only once at startup to drop privileges and exposes zero TLS/host ports |
+| `redis` (`x3` instances) | `3` / `0` | `redis:7.4.12-alpine` (pinned lowest-CVE digest) | **`3` / `0`** | Rejected `alpine3.22` (`7` HIGH OpenSSL CVEs); remaining `3` HIGH (`CVE-2026-140044`) sit in unused BusyBox `httpd`, unexposed |
+| `postgres-exporter` | `48` / `1` | `v0.21.1` | **`0` / `0`** | Eliminated all upstream Go `stdlib` & `x/crypto` findings; `pg_monitor` read-only role |
+| `redis-exporter` | `53` / `3` | `v1.99.0` | **`1` / `0`** | Eliminated `3` CRIT (`libcrypto3`/`libssl3`/`stdlib`); remaining `1` HIGH (`CVE-2026-116591` `klauspost/compress` `1.20.1 -> 1.20.2`), private internal network only |
+| `prometheus` | `110` / `4` | `prom/prometheus:v3.17.0` | **`2` / `0`** | Eliminated all `4` CRIT (`grpc`, `stdlib`) & `108` HIGH; remaining `2` HIGH (`CVE-2026-42154` across `prometheus`/`promtool`), optional loopback-only (`127.0.0.1:9090`) |
+| `grafana` | `141` / `9` | `grafana/grafana:11.6.16` | **`94` / `2`** | Rejected `11.5.10` (`159H / 9C`). Eliminated `7` CRIT; remaining `2` CRIT (`CVE-2026-111497` `brotli-libs 1.2.0-r1`, `GHSA-r277-6w6q-xmqw` `kin-openapi v0.132.0`) & `94` HIGH (`stdlib v1.26.4`, `curl`, etc.) mitigated by optional profile, `127.0.0.1:3000` loopback bind, disabled anonymous/signup access |
+| **Total Across All 10 Images** | **`543` / `18`** | **Pinned Patched Digests** | **`128` / `3`** | **`-76.4%` HIGH, `-83.3%` CRITICAL; `0` HIGH/`0` CRITICAL across all 3 application images** |
