@@ -1,7 +1,7 @@
 # Phase 4 Report: Custom Aliases, QR Codes, Link History and Sharing
 
 **Date:** 2026-12-07  
-**Workspace:** `d:\VS code\url-shortener`  
+**Workspace:** `<workspace-root>`  
 **Previous Commit (Phase 3):** `841aa74`  
 
 ---
@@ -21,7 +21,7 @@ Phase 4 introduced user-requested link features — optional custom aliases, cli
 
 ## 2. Database Backup & Migration `0003` Verification
 
-- **Pre-Phase-4 Backup (Outside Tracked Tree):** `C:\Users\kaush\.gemini\antigravity\brain\c8df637b-6e51-4431-99a6-f6b8bdb915aa\scratch\urlshortener_pre_phase4_backup_20261207.sql` (`5,675` bytes).
+- **Pre-Phase-4 Backup (Outside Tracked Tree):** `<external-backup-dir>/urlshortener_pre_phase4_backup_20261207.sql` (`5,675` bytes).
 - **Restored-Copy Migration Rehearsal:** Restored the pre-Phase-4 SQL backup into an ephemeral `restore_copy_p4` DB inside the isolated Postgres container, executed `python -m app.db.migrate up` (`Applied migration 0003_support_custom_aliases in 9ms.`), verified `['0001', '0002', '0003']`, `row_count=8, min_id=1, max_id=8`, `character_maximum_length=32`, and runtime role privileges (`can_sel=t, can_ins=t, can_upd=f, can_del=f`).
 - **Live Primary Verification:**
   - `migrate status`: `{'applied': ['0001', '0002', '0003'], 'pending': [], 'checksum_mismatches': [], 'is_up_to_date': True}`.

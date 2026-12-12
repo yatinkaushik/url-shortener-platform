@@ -104,7 +104,7 @@ This service returns HTTP `302 Found` with a `Location` header; **the backend ne
 
 - **Local Development:** Bound strictly to `127.0.0.1:8081` (`gateway`), `127.0.0.1:9090` (`prometheus`), and `127.0.0.1:3000` (`grafana`, auth enabled, anonymous access disabled); `postgres` and `redis` ports are not published to the host; `/metrics` and `/internal/` return `404` on the public gateway; no Docker socket mount or privileged monitoring container is used; `.env` remains local and gitignored.
 - **Future Public Deployment:** Requires HTTPS termination with HSTS (`docker-compose.prod.yml` + `nginx/nginx.prod.conf`), a real-IP trusted-CDN configuration, Redis password/ACL (`REDIS_URL` with auth), keeping Prometheus/Grafana/exporters on an internal VPN/management network rather than public ingress, external WAF/DDoS protection, email verification/account recovery, and phishing/malware URL reputation checks.
-- **Vulnerability Disclosure & Governance:** Because this is a pre-release portfolio engineering repository with no hosted public service or chosen open-source license yet, no external security-contact email is published; security concerns should be reported through repository governance channels once published.
+- **Vulnerability Disclosure & Governance:** Because this repository is published strictly as source code with no hosted public service or deployment, vulnerability reports should be opened via repository governance channels (without disclosing live user credentials). Licensed under the [MIT License](LICENSE).
 
 ---
 

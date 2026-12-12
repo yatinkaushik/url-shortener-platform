@@ -1,7 +1,7 @@
 # Comprehensive Read-Only Project Audit: URL Shortener
 
 **Audit Date:** 2026-12-04  
-**Workspace Root:** `d:\VS code\url-shortener`  
+**Workspace Root:** `<workspace-root>`  
 **Audit Scope:** Full read-only inspection of backend, frontend, database schema/state, Docker/Nginx infrastructure, security posture, tests, and runtime logs.  
 **Audit Constraints Observed:** Zero modifications to existing project files, zero dependency installations/upgrades, zero destructive Docker/DB operations, and all `.env` secret values redacted.
 
@@ -59,7 +59,7 @@ The project implements a single-purpose URL shortening service with:
 Excludes `node_modules/`, `.git/`, `__pycache__/`, `.venv/`, `venv/`, and build caches:
 
 ```text
-d:\VS code\url-shortener\
+<workspace-root>\
 ├── .env                          # Local runtime env vars (UTF-8 BOM, CRLF; gitignored)
 ├── .env.example                  # Template env vars (uses urladmin/urlshortener)
 ├── .gitignore                    # Git ignore rules
@@ -531,7 +531,7 @@ PythonFinalizationError: cannot join thread at interpreter shutdown
 
 | Check | Exact Command | Result | Details / Observations |
 | :--- | :--- | :--- | :--- |
-| **Frontend Lint** | `Set-Location "d:\VS code\url-shortener\frontend"; npm run lint` | **PASS** (exit 0) | `oxlint`: `Found 0 warnings and 0 errors. Finished in 88ms on 3 files with 104 rules`. |
+| **Frontend Lint** | `Set-Location "<workspace-root>\frontend"; npm run lint` | **PASS** (exit 0) | `oxlint`: `Found 0 warnings and 0 errors. Finished in 88ms on 3 files with 104 rules`. |
 | **Frontend Vulnerability Scan** | `npm audit --json` (in `frontend/`) | **PASS** (exit 0) | `0` vulnerabilities (`info: 0, low: 0, moderate: 0, high: 0, critical: 0`) across `68` dependencies (`7` prod, `62` dev). |
 | **Frontend Nginx Config & HTTP** | `docker exec url-shortener-frontend nginx -t` & `wget -qSO- http://127.0.0.1/` | **PASS** | `nginx: configuration file /etc/nginx/nginx.conf test is successful`; returns `HTTP/1.1 200 OK` serving Vite `index.html`. |
 | **Frontend Built Bundle Inspection** | `docker exec url-shortener-frontend sh -c "grep -o '.\{0,25\}localhost:8000.\{0,25\}' /usr/share/nginx/html/assets/*.js"` | **FAIL (Bug Confirmed)** | Verified `xe="http://localhost:8000"` is baked into `/assets/index-BE7d1gUV.js`. |

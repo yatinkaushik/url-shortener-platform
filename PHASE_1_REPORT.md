@@ -1,7 +1,7 @@
 # Phase 1 & Phase 1.1 Restoration Report: URL Shortener
 
 **Date:** 2026-12-04  
-**Workspace:** `d:\VS code\url-shortener`  
+**Workspace:** `<workspace-root>`  
 **Phase Goal:** Restore a fully functional, reproducible, host-accessible containerized URL Shortener application while preserving the existing architecture, persistent volumes, original PostgreSQL records, and unrelated projects on the host.
 
 ---
@@ -92,7 +92,7 @@ Phase 1 and Phase 1.1 fully restored the URL Shortener stack from a non-function
 
 ## 5. Database Backup & Preservation Verification
 
-- **Backup Location (outside Git tree):** `C:\Users\kaush\.gemini\antigravity\brain\c8df637b-6e51-4431-99a6-f6b8bdb915aa\scratch\urlshortener_backup_20261204.sql` (`7,098` bytes).
+- **Backup Location (outside Git tree):** `<external-backup-dir>/urlshortener_backup_20261204.sql` (`7,098` bytes).
 - **Backup Integrity Comparison:** Parsed all 7 `COPY public.urls` rows from the backup (UTF-16LE) and compared against live `COPY (SELECT id, short_code, original_url, created_at, expires_at FROM public.urls ORDER BY id) TO STDOUT`.
   - Result: `Backup row count=7`, `All 7 backup rows still identically present in live DB: True` (`id` `1..7` preserved identically; `id=8` created at `2026-12-03 23:49:58.470443+00` via Chrome user check on `:8081`).
 

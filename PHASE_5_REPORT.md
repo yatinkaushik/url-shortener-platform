@@ -1,7 +1,7 @@
 # Phase 5 Report: Authentication, Authorization and Personal Link Management
 
 **Date:** 2026-12-07  
-**Workspace:** `d:\VS code\url-shortener`  
+**Workspace:** `<workspace-root>`  
 **Previous Commit (Phase 4):** `2d28f55`  
 
 ---

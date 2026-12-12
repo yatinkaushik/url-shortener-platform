@@ -1,7 +1,7 @@
 # Phase 2 Report: Backend Architecture, Database Migrations, and Engineering Foundation
 
 **Date:** 2026-12-04  
-**Workspace:** `d:\VS code\url-shortener`  
+**Workspace:** `<workspace-root>`  
 **Baseline Commit:** `7da97cbd358b9baaea55bacf62a06033ebae1658` (`chore: establish stable URL shortener baseline`)
 
 ---
@@ -88,7 +88,7 @@ Applied on primary `urlshortener` database (and tested beforehand on both empty 
 
 ## 6. Backup and Data Preservation Verification
 
-- **Pre-Phase-2 Backup:** `C:\Users\kaush\.gemini\antigravity\brain\c8df637b-6e51-4431-99a6-f6b8bdb915aa\scratch\urlshortener_pre_phase2_backup_20261204.sql` (`3,525` bytes, UTF-8).
+- **Pre-Phase-2 Backup:** `<external-backup-dir>/urlshortener_pre_phase2_backup_20261204.sql` (`3,525` bytes, UTF-8).
 - **Post-Migration Data Verification:** Compared all rows via `COPY (SELECT id, short_code, original_url, created_at, expires_at FROM public.urls ORDER BY id) TO STDOUT`:
   - `Backup rows=8, Live rows=8, Exact SHA256 match=True` (`8be180f7079f06f767c58ccce80a5ac1371166ec53e8438e0620e8dcdbc94e0a`).
 

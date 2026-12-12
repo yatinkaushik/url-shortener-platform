@@ -69,9 +69,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and ADRs `0001`–`0015` under 
 
 ---
 
-## 5. Pending User Decisions
+## 5. Publication & Production-Hosting Notes
 
-Before publishing or deploying externally, explicit user confirmation is required for:
-- **Open-Source License:** Selecting and adding `LICENSE` (e.g., `MIT` or `Apache-2.0`; repository currently carries no license file).
-- **GitHub Publication:** Creating/configuring the remote origin and pushing `main`.
-- **Public Hosting:** Provisioning infrastructure and TLS certificates if deploying beyond `127.0.0.1`.
+- **License & Public Source Release:** Published under the [MIT License](LICENSE) (`Copyright (c) 2026 Yatin Kaushik`).
+- **Hosting Boundary:** Released as source code only; no live cloud service, container registry images, or public endpoints are deployed.

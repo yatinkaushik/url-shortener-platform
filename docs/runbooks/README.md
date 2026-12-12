@@ -1,7 +1,7 @@
 # URL Shortener Operational Runbooks
 
 Index of incident response runbooks aligned with `infrastructure/monitoring/prometheus/alerts.yml`.
-All commands target the Windows PowerShell project root (`d:\VS code\url-shortener`) and **never delete persistent volumes or run destructive resets**.
+All commands target the Windows PowerShell project root (`<workspace-root>`) and **never delete persistent volumes or run destructive resets**.
 
 | # | Runbook | Triggered By |
 |---|---|---|

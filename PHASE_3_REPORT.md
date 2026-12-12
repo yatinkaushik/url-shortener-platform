@@ -1,7 +1,7 @@
 # Phase 3 Report: Security Hardening and Abuse Prevention
 
 **Date:** 2026-12-07  
-**Workspace:** `d:\VS code\url-shortener`  
+**Workspace:** `<workspace-root>`  
 **Previous Commit (Phase 2):** `30c50fc` (`refactor: establish versioned migrations and backend engineering foundation`)
 
 ---
@@ -115,7 +115,7 @@ Full STRIDE analysis is documented in [SECURITY.md](SECURITY.md). Summarized dem
 
 ## 5. Data Preservation & Restart Verification
 
-- **Pre-Phase-3 Backup:** `C:\Users\kaush\.gemini\antigravity\brain\c8df637b-6e51-4431-99a6-f6b8bdb915aa\scratch\urlshortener_pre_phase3_backup_20261207.sql` (`5,114` bytes).
+- **Pre-Phase-3 Backup:** `<external-backup-dir>/urlshortener_pre_phase3_backup_20261207.sql` (`5,114` bytes).
 - **Post-Deployment SHA-256 Match:** `Backup rows=8, Live rows=8, Exact SHA256 match=True` (`8be180f7079f06f767c58ccce80a5ac1371166ec53e8438e0620e8dcdbc94e0a`).
 - **Controlled Restart (`docker compose restart backend nginx`):** All 5 primary containers healthy, `127.0.0.1:8081->8080/tcp` persisted, `GET http://localhost:8081/health` returned `200` with all security headers verified.
 - **Cleanup & Unrelated Resources:** `url-shortener-test` stack torn down (`0` remaining test containers/networks/volumes); unrelated containers/volumes untouched.
