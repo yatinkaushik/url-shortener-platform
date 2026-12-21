@@ -54,6 +54,17 @@ def _resolve_and_cache_ip(request: Request) -> str:
     peer_raw = request.client.host if request.client and request.client.host else ""
     peer_ip = _normalize_ip(peer_raw)
 
+    # An authenticated shared edge-proxy secret proves the request transited our trusted
+    # Vercel serverless proxy even if the platform LB peer IP is outside RFC1918 CIDRs.
+    if edge_proxy_verified(request):
+        for hdr_name in ("X-Vercel-Forwarded-For", "X-Real-IP"):
+            raw_val = request.headers.get(hdr_name)
+            if raw_val:
+                for entry in raw_val.split(","):
+                    normalized = _normalize_ip(entry)
+                    if normalized:
+                        return normalized
+
     is_trusted_proxy = False
     if peer_ip is not None:
         peer_addr = ipaddress.ip_address(peer_ip)
@@ -62,15 +73,6 @@ def _resolve_and_cache_ip(request: Request) -> str:
     resolved = peer_ip or "unknown"
     if not is_trusted_proxy:
         return resolved
-
-    # When an explicit shared edge-proxy secret matches, honor verified Vercel forwarding headers.
-    if edge_proxy_verified(request):
-        for hdr_name in ("X-Vercel-Forwarded-For", "X-Real-IP"):
-            raw_val = request.headers.get(hdr_name)
-            if raw_val:
-                normalized = _normalize_ip(raw_val)
-                if normalized:
-                    return normalized
 
     if settings.PROXY_TRUST_MODE == "render_edge":
         # On Render, Cloudflare/Render edge overwrites True-Client-IP and CF-Connecting-IP;

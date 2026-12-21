@@ -63,23 +63,23 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://url-shortener-backend-1oia.onrender.com/api/:path*"
+      "destination": "/api/proxy?__vp=/api/:path*"
     },
     {
       "source": "/health",
-      "destination": "https://url-shortener-backend-1oia.onrender.com/health"
+      "destination": "/api/proxy?__vp=/health"
     },
     {
       "source": "/ready",
-      "destination": "https://url-shortener-backend-1oia.onrender.com/ready"
+      "destination": "/api/proxy?__vp=/ready"
     },
     {
       "source": "/live",
-      "destination": "https://url-shortener-backend-1oia.onrender.com/live"
+      "destination": "/api/proxy?__vp=/live"
     },
     {
       "source": "/:code((?!(?:api|v1|shorten|health|ready|live|docs|redoc|openapi|assets|static|admin|login|logout|register|auth|account|profile|users|dashboard|settings|metrics|status|favicon|robots|sitemap|manifest|well-known|urls|links|qr|history|export|analytics)$)[0-9a-zA-Z][0-9a-zA-Z_-]{1,30}[0-9a-zA-Z])",
-      "destination": "https://url-shortener-backend-1oia.onrender.com/:code"
+      "destination": "/api/proxy?__vp=/:code"
     },
     {
       "source": "/(.*)",

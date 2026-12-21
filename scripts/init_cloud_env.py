@@ -43,6 +43,7 @@ def generate_cloud_secrets() -> dict[str, str]:
         "WORKER_DB_PASSWORD": secrets.token_urlsafe(24),
         "CSRF_SECRET_KEY": secrets.token_urlsafe(36),
         "ANALYTICS_HMAC_SECRET": secrets.token_urlsafe(36),
+        "EDGE_PROXY_SECRET": secrets.token_urlsafe(36),
         "REGISTRATION_INVITE_CODE": f"demo-{secrets.token_urlsafe(12)}",
     }
 

@@ -119,10 +119,26 @@ def test_render_edge_ip_extraction_ignores_spoofable_headers(monkeypatch):
     )
     assert extract_client_ip(req_edge) == "198.51.100.99"
 
-    # Untrusted peer cannot spoof any forwarding header
+    # Authenticated shared edge secret honors X-Vercel-Forwarded-For even if LB peer is outside RFC1918
+    req_edge_cgnat = _fake_request(
+        "100.64.1.25",
+        {
+            "True-Client-IP": "76.76.21.99",
+            "X-Vercel-Forwarded-For": "::ffff:198.51.100.99, 76.76.21.99",
+            "X-Edge-Proxy-Secret": "e" * 24,
+        },
+    )
+    assert extract_client_ip(req_edge_cgnat) == "198.51.100.99"
+
+    # Untrusted peer without matching secret cannot spoof any forwarding header
     req_untrusted = _fake_request(
         "203.0.113.10",
-        {"True-Client-IP": "1.1.1.1", "X-Forwarded-For": "2.2.2.2"},
+        {
+            "True-Client-IP": "1.1.1.1",
+            "X-Forwarded-For": "2.2.2.2",
+            "X-Vercel-Forwarded-For": "3.3.3.3",
+            "X-Edge-Proxy-Secret": "wrong-secret",
+        },
     )
     assert extract_client_ip(req_untrusted) == "203.0.113.10"
 
@@ -158,6 +174,8 @@ def test_require_edge_proxy_secret_blocks_direct_api_but_allows_health(monkeypat
         blocked = client.get("/api/v1/auth/me")
         assert blocked.status_code == 403
         assert client.get("/api/v1/auth/me", headers=edge_headers).status_code == 200
+        assert client.post("/api/v1/shorten", json={"url": "https://example.com"}).status_code == 403
+        assert client.get("/AbCd123", follow_redirects=False).status_code == 403
 
 
 def test_registration_modes_disabled_and_invite_only(monkeypatch):
@@ -290,9 +308,20 @@ def test_vercel_and_render_manifests_enforce_security_and_route_precedence(tmp_p
 
     rewrites = vercel["rewrites"]
     assert rewrites[-1] == {"source": "/(.*)", "destination": "/index.html"}
+    api_rule = next(r for r in rewrites if r["source"] == "/api/:path*")
+    assert api_rule["destination"] == "/api/proxy?__vp=/api/:path*"
     code_rule = next(r for r in rewrites if r["source"].startswith("/:code("))
+    assert code_rule["destination"] == "/api/proxy?__vp=/:code"
     inner = code_rule["source"][len("/:code("):-1]
     pattern = re.compile(f"^/{inner}$")
+
+    proxy_js_path = repo_root / "frontend" / "api" / "proxy.js"
+    assert proxy_js_path.exists()
+    proxy_js = proxy_js_path.read_text(encoding="utf-8")
+    assert "X-Edge-Proxy-Secret" in proxy_js
+    assert "X-Vercel-Forwarded-For" in proxy_js
+    assert 'redirect: "manual"' in proxy_js
+    assert "getSetCookie" in proxy_js
 
     for short in ("AbC1234", "my-alias", "apisauce", "login-demo", "healthcheck"):
         assert pattern.fullmatch(f"/{short}"), f"Expected short code /{short} to proxy to backend"
@@ -313,22 +342,29 @@ def test_vercel_and_render_manifests_enforce_security_and_route_precedence(tmp_p
 
     tmp_vercel = tmp_path / "vercel.json"
     tmp_vercel.write_text(
-        vercel_path.read_text(encoding="utf-8").replace(
-            "https://url-shortener-backend-1oia.onrender.com",
-            "https://YOUR_RENDER_SERVICE.onrender.com",
+        json.dumps(
+            {
+                "rewrites": [
+                    {"source": "/api/:path*", "destination": "https://YOUR_RENDER_SERVICE.onrender.com/api/:path*"},
+                    {"source": "/health", "destination": "https://YOUR_RENDER_SERVICE.onrender.com/health"},
+                    {"source": "/ready", "destination": "https://YOUR_RENDER_SERVICE.onrender.com/ready"},
+                    {"source": "/live", "destination": "https://YOUR_RENDER_SERVICE.onrender.com/live"},
+                    {"source": "/:code", "destination": "https://YOUR_RENDER_SERVICE.onrender.com/:code"},
+                ]
+            }
         ),
         encoding="utf-8",
     )
     updated_count = helper.update_vercel_backend_origin(tmp_vercel, "https://demo-api.onrender.com/")
     assert updated_count >= 5
     assert "https://demo-api.onrender.com/api/:path*" in tmp_vercel.read_text(encoding="utf-8")
-    assert "https://url-shortener-backend-1oia.onrender.com/api/:path*" in vercel_path.read_text(encoding="utf-8")
     with pytest.raises(ValueError):
         helper.update_vercel_backend_origin(tmp_vercel, "http://insecure.onrender.com")
 
     secrets_dict = helper.generate_cloud_secrets()
     assert len(secrets_dict["CSRF_SECRET_KEY"]) >= 32
     assert len(secrets_dict["ANALYTICS_HMAC_SECRET"]) >= 32
+    assert len(secrets_dict["EDGE_PROXY_SECRET"]) >= 32
     assert secrets_dict["CSRF_SECRET_KEY"] != secrets_dict["ANALYTICS_HMAC_SECRET"]
 
 

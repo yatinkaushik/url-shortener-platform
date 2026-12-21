@@ -13,7 +13,7 @@ This guide documents deploying the **URL Shortener Platform** across four zero-c
 
 | Component | Provider / Plan | Verified Free-Tier Limits | Compatibility & Adaptation Notes |
 |---|---|---|---|
-| **Frontend (React + Vite)** | **Vercel Hobby** | `100 GB/mo` transfer, `1M` CDN requests/mo, `2,048` routes/deployment, automatic HTTPS | Configured in [frontend/vercel.json](../frontend/vercel.json) with strict CSP, `no-store` on `/api/*`, immutable cache on `/assets/*`, short-code rewrites, and SPA fallback (`/(.*) -> /index.html`). |
+| **Frontend (React + Vite)** | **Vercel Hobby** | `100 GB/mo` transfer, `1M` CDN & Function reqs/mo, `2,048` routes/deploy, `1` free WAF rate-limit rule (`1M` allowed reqs/mo) | Configured in [frontend/vercel.json](../frontend/vercel.json) with strict CSP, `no-store` on `/api/*`, immutable cache on `/assets/*`, SPA fallback (`/(.*) -> /index.html`), and authenticated Node.js serverless proxy [frontend/api/proxy.js](../frontend/api/proxy.js) for `/api/*`, `/health`, `/ready`, `/live`, and short-code routes. Static assets & SPA pages remain pure CDN (`0` function invocations). |
 | **Backend API + Consumer** | **Render Free Web Service** | `512 MB` RAM, `0.1` vCPU, `750` instance hrs/mo, ephemeral FS, sleeps after `15 min` idle (~`30–60s` cold start) | Reuses hardened `python:3.14-alpine` [backend/Dockerfile](../backend/Dockerfile) (`0` HIGH/CRITICAL Trivy findings). Binds `0.0.0.0:$PORT` with `UVICORN_WORKERS=1`, smaller pools (`5 + 2` max conns), and pre-start migrations before Uvicorn starts (`preDeployCommand` is paid-only on Render). |
 | **PostgreSQL** | **Neon Free** | PostgreSQL `14–18` (use PG `17`), `1 GB` storage, `100 CU-hr/mo`, auto-suspends after `5 min` idle (`0.5–2s` wake) | Supports TLS (`?sslmode=require`). Uses direct non-pooled DSN for `MIGRATION_DATABASE_URL` (`pg_advisory_lock` compatible), provisions least-privilege `shortener_app` & `shortener_worker` roles automatically, and skips `pg_monitor` (`MONITOR_DB_USER` unset). |
 | **Redis (TLS)** | **Upstash Free** | **1 database/account**, `250 MB` RAM, **`500,000` commands/mo**, `10 GB/mo`, TLS (`rediss://`), supports Lua & `XAUTOCLAIM` | Single Upstash DB shared safely via non-overlapping prefixes (`url:*`, `ratelimit:*`, `analytics:*`). Uses cross-region TLS timeouts (`REDIS_SOCKET_TIMEOUT_SECONDS=5.0`, `ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS=5.0`, `ANALYTICS_INGEST_TIMEOUT_SECONDS=2.0`), bounded readiness caching (`HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS=60.0`), and event-driven `run_embedded_loop()` (`ANALYTICS_BACKLOG_METRICS_ENABLED=false`, `ANALYTICS_WORKER_POLL_INTERVAL_SECONDS=300`) instead of aggressive idle polling. |
@@ -25,9 +25,13 @@ This guide documents deploying the **URL Shortener Platform** across four zero-c
 
 ## 2. Cloud Runtime Security & Architecture Decisions
 
-1. **Trusted Proxy Handling (`PROXY_TRUST_MODE=render_edge`):**
-   - When deployed behind Render (`cloudflare` edge), `rate_limiter.py` ignores forgeable `X-Real-IP` / `X-Vercel-Forwarded-For` headers from untrusted callers and prioritizes Render/Cloudflare's edge-overwritten `True-Client-IP` / `CF-Connecting-IP`, falling back to the rightmost untrusted `X-Forwarded-For` hop.
-   - **Trade-off with static `vercel.json` rewrites:** Traffic flowing `User -> Vercel -> Render` reaches Render from Vercel's regional PoP egress IP. Without upgrading to a server-side proxy middleware injecting `X-Edge-Proxy-Secret`, visitors sharing the same Vercel regional PoP share that PoP's edge rate-limit bucket rather than allowing spoofable forwarding headers from direct callers. Optional `EDGE_PROXY_SECRET` + `REQUIRE_EDGE_PROXY_SECRET=true` is implemented in the backend for future edge-middleware hardening.
+1. **Authenticated Edge Proxy & Trusted Client IP (`frontend/api/proxy.js` + `PROXY_TRUST_MODE=render_edge`):**
+   - Static `vercel.json` external rewrites route through Vercel's rotating regional PoP egress IPs, which previously diluted Render's per-IP rate limiting across multiple egress IPs.
+   - Instead, `/api/*`, `/health`, `/ready`, `/live`, and short-code routes rewrite to the zero-dependency Node.js serverless function [frontend/api/proxy.js](../frontend/api/proxy.js).
+   - `proxy.js` **strips all spoofable client headers** (`X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Forwarded`, `X-Edge-Proxy-Secret`, `X-Vercel-Forwarded-For`, `Host`, etc.), reads the real client IP strictly from Vercel's edge-overwritten `x-vercel-forwarded-for`, injects `X-Vercel-Forwarded-For` + `X-Edge-Proxy-Secret`, preserves multiple `Set-Cookie` headers (`getSetCookie()`), forwards `302` redirects manually (`redirect: "manual"`), enforces a `128 KB` body cap (`413`), and rejects invalid/traversal/`/api/proxy`/`/metrics` paths (`404`).
+   - On Render, `rate_limiter.py` honors `X-Vercel-Forwarded-For` when `X-Edge-Proxy-Secret` matches (constant-time `hmac.compare_digest`), even if the platform load-balancer peer IP sits outside RFC1918 CIDRs. Enabling `REQUIRE_EDGE_PROXY_SECRET=true` on Render blocks direct `onrender.com` bypasses with HTTP `403` while keeping `/live`, `/ready`, and `/health` returning `200` for Render's internal health checks.
+   - **Zero-downtime rollout sequence:** (1) Set `EDGE_PROXY_SECRET` on Render (`REQUIRE_EDGE_PROXY_SECRET=false`), (2) set identical `EDGE_PROXY_SECRET` (plus optional `BACKEND_ORIGIN` and `PROXY_REQUIRE_SECRET=true`) on Vercel and redeploy, (3) verify `10 req/min` enforcement via Vercel, (4) flip `REQUIRE_EDGE_PROXY_SECRET=true` on Render.
+   - **Optional free defense-in-depth:** Vercel Hobby also includes `1` free WAF rate-limit rule (`1M` allowed reqs/mo); you can optionally add one on `POST /api/v1/shorten` as an outer layer alongside Redis rate limiting.
 2. **Same-Origin Cookies & CSRF:**
    - All frontend API calls go same-origin through `https://<your-app>.vercel.app/api/...` (`VITE_API_BASE_URL` empty).
    - Backend sets `HttpOnly; Secure; SameSite=Lax` cookies with **no `Domain` attribute**, binding sessions strictly to your Vercel origin. `/api/(.*)` responses return `Cache-Control: no-store, no-cache, must-revalidate, private` from both FastAPI and `vercel.json`.
@@ -68,7 +72,11 @@ python scripts/init_cloud_env.py --generate-secrets
 | `REGISTRATION_MODE` | `render.yaml` (`invite_only` or `disabled`) | Render | Prevents drive-by unverified account creation |
 | `REGISTRATION_INVITE_CODE` | Operator-generated (`>=8` chars) | Render | Invite code shared with portfolio reviewers when `REGISTRATION_MODE=invite_only` |
 | `PORT` | **Render** (injected automatically) | Render | Dynamic container listen port |
-| `VITE_API_BASE_URL` | Leave **unset / empty** | Vercel | Keeps frontend API requests same-origin via `vercel.json` rewrites |
+| `EDGE_PROXY_SECRET` | Operator-generated (`init_cloud_env.py`, `>=32` chars) | Render + Vercel | Shared secret authenticating `frontend/api/proxy.js` -> Render |
+| `REQUIRE_EDGE_PROXY_SECRET` | `false` during rollout, then `true` | Render | Blocks direct `onrender.com` bypasses (`403`) while allowing `/live`, `/ready`, `/health` |
+| `BACKEND_ORIGIN` | `https://<your-service>.onrender.com` | Vercel | Upstream Render origin for `frontend/api/proxy.js` |
+| `PROXY_REQUIRE_SECRET` | `true` once `EDGE_PROXY_SECRET` is set | Vercel | Fails closed (`503`) if `EDGE_PROXY_SECRET` is accidentally removed |
+| `VITE_API_BASE_URL` | Leave **unset / empty** | Vercel | Keeps frontend API requests same-origin via `/api/proxy` |
 
 ---
 
