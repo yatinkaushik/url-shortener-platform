@@ -2,6 +2,11 @@
 
 This guide documents deploying the **URL Shortener Platform** across four zero-cost cloud services without altering the local Docker Compose deployment (`docker-compose.yml`, port `8081`) or local Prometheus/Grafana monitoring stack.
 
+**Live Portfolio Deployment (`deploy/free-cloud`):**
+- **Frontend (Vercel Hobby):** `https://url-shortener-platform-bice.vercel.app`
+- **Backend (Render Free, Oregon):** `https://url-shortener-backend-1oia.onrender.com`
+- **Database (Neon PostgreSQL 18, Singapore)** & **Redis (Upstash Free TLS, Mumbai)**
+
 ---
 
 ## 1. Free-Tier Architecture & Provider Compatibility Audit
@@ -29,6 +34,7 @@ This guide documents deploying the **URL Shortener Platform** across four zero-c
    - Public `/metrics`, `/docs`, `/redoc`, and `/openapi.json` are disabled (`404`).
 3. **Database Least Privilege (`shortener_app` & `shortener_worker`):**
    - `MIGRATION_DATABASE_URL` (`neondb_owner`) runs migrations `0001`–`0006` on startup (`RUN_MIGRATIONS_BEFORE_START=true`) and creates/reconciles `shortener_app` (runtime API/auth, read-only on `click_events`, no `DELETE` on `urls`) and `shortener_worker` (`click_events` `SELECT, INSERT, DELETE` only, zero access to `users` or `user_sessions`).
+   - Role reconciliation (`_reconcile_role` in `backend/app/db/migrate.py`) is **non-superuser safe and idempotent**: on repeated deploys under Neon (`neon_superuser`), it only emits `ALTER ROLE ... WITH PASSWORD ...` (plus non-privileged drift fixes) without attempting to alter `SUPERUSER`, `REPLICATION`, or `BYPASSRLS`, while failing closed if an existing role holds unexpected elevated attributes.
    - Backend HTTP handlers connect strictly via `DATABASE_URL` (`shortener_app`); the single supervised embedded consumer uses `WORKER_DATABASE_URL` (`shortener_worker`).
    - Never migrate or import existing local PostgreSQL records/backups into Neon. Start with a completely fresh cloud database.
 4. **Upstash Quota-Safe Embedded Analytics (`EMBEDDED_ANALYTICS_WORKER_ENABLED=true`):**
@@ -75,7 +81,18 @@ python scripts/init_cloud_env.py --generate-secrets
 
 ---
 
-## 5. Rollback Instructions
+## 5. Manual Credential Rotation & Rollback Instructions
+
+### Credential Rotation (Zero Secrets in Git)
+
+If any cloud credential was ever pasted into a chat, screenshot, log export, or shared note, rotate it directly in the provider dashboard (never commit credentials to Git):
+
+1. **Neon `neondb_owner` password:** Rotate in Neon Console -> **Roles** -> `neondb_owner` -> **Reset password**, then update `MIGRATION_DATABASE_URL` in Render Environment.
+2. **`shortener_app` & `shortener_worker` passwords:** Generate fresh URL-safe passwords locally (`python scripts/init_cloud_env.py --generate-secrets`). Update **both** `APP_DB_PASSWORD` + `DATABASE_URL` (and `WORKER_DB_PASSWORD` + `WORKER_DATABASE_URL`) together in Render Environment and redeploy; pre-start `migrate.py` rotates both role passwords idempotently under `neondb_owner` without altering `SUPERUSER`.
+3. **Upstash Redis token (`REDIS_URL`):** Reset password/token in Upstash Console -> **Database Details**, copy the updated `rediss://` URI, and update `REDIS_URL` in Render Environment.
+4. **Application secrets (`CSRF_SECRET_KEY`, `ANALYTICS_HMAC_SECRET`, `REGISTRATION_INVITE_CODE`):** Replace in Render Environment with fresh random values and redeploy (rotating `CSRF_SECRET_KEY` invalidates existing pre-login/session CSRF tokens cleanly; rotating `ANALYTICS_HMAC_SECRET` starts a new daily visitor-hash key).
+
+### Rollback
 
 1. **Disable analytics only (keep shortening/auth live):** Set `ANALYTICS_ENABLED=false` and `EMBEDDED_ANALYTICS_WORKER_ENABLED=false` in Render Dashboard -> Environment -> Save & redeploy.
 2. **Disable public registration immediately:** Set `REGISTRATION_MODE=disabled` in Render Dashboard.
