@@ -113,6 +113,8 @@ function hasControlChar(str) {
 /**
  * Validate and extract the rewritten upstream path + sanitized query string.
  * Rejects missing/duplicate __vp parameters, traversal, reserved routes, and /api/proxy.
+ * Allows percent-encoded forward slashes (%2F) because Vercel's rewrite engine encodes
+ * captured path segments in query strings; the decoded path is strictly allowlisted below.
  */
 export function resolveTargetPath(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl.startsWith("/")) return null;
@@ -123,26 +125,33 @@ export function resolveTargetPath(rawUrl) {
     return null;
   }
 
-  // Reject percent-encoded slashes/backslashes in raw __vp BEFORE URLSearchParams decodes them.
+  // Reject encoded backslashes (%5C) in raw __vp BEFORE URLSearchParams decodes them.
   const qIdx = rawUrl.indexOf("?");
   if (qIdx >= 0) {
     const rawQuery = rawUrl.slice(qIdx + 1).split("#", 1)[0];
     for (const pair of rawQuery.split("&")) {
       if (pair.startsWith("__vp=")) {
         const rawVal = pair.slice(5);
-        if (/%2f|%5c/i.test(rawVal)) return null;
+        if (/%5c/i.test(rawVal)) return null;
       }
     }
   }
 
-  const vpValues = parsed.searchParams.getAll("__vp");
-  if (vpValues.length !== 1) return null;
+  let targetPath;
+  if (parsed.pathname === "/api/proxy") {
+    const vpValues = parsed.searchParams.getAll("__vp");
+    if (vpValues.length !== 1) return null;
+    targetPath = vpValues[0];
+    parsed.searchParams.delete("__vp");
+  } else {
+    targetPath = parsed.pathname;
+  }
 
-  const targetPath = vpValues[0];
   if (
     !targetPath ||
     !targetPath.startsWith("/") ||
     targetPath.startsWith("//") ||
+    targetPath.includes("//") ||
     targetPath.includes("..") ||
     targetPath.includes("\\") ||
     hasControlChar(targetPath) ||
@@ -159,7 +168,6 @@ export function resolveTargetPath(rawUrl) {
 
   if (!isHealth && !isApi && !isShortCode) return null;
 
-  parsed.searchParams.delete("__vp");
   const qs = parsed.searchParams.toString();
   return {
     path: targetPath,

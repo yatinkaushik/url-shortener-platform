@@ -117,6 +117,27 @@ describe("Vercel authenticated edge proxy", () => {
       isApi: false,
     });
 
+    expect(resolveTargetPath("/api/proxy?__vp=%2Fapi%2Fv1%2Fauth%2Fme")).toEqual({
+      path: "/api/v1/auth/me",
+      pathWithQuery: "/api/v1/auth/me",
+      isApi: true,
+    });
+    expect(resolveTargetPath("/api/proxy?__vp=%2Flive")).toEqual({
+      path: "/live",
+      pathWithQuery: "/live",
+      isApi: false,
+    });
+    expect(resolveTargetPath("/api/proxy?__vp=%2F2SntVjJ")).toEqual({
+      path: "/2SntVjJ",
+      pathWithQuery: "/2SntVjJ",
+      isApi: false,
+    });
+    expect(resolveTargetPath("/api/v1/links?page=2")).toEqual({
+      path: "/api/v1/links",
+      pathWithQuery: "/api/v1/links?page=2",
+      isApi: true,
+    });
+
     for (const bad of [
       "/api/proxy",
       "/api/proxy?__vp=/api/v1/shorten&__vp=/live",
@@ -126,7 +147,8 @@ describe("Vercel authenticated edge proxy", () => {
       "/api/proxy?__vp=/openapi.json",
       "/api/proxy?__vp=/api/v1/../metrics",
       "/api/proxy?__vp=//evil.example/foo",
-      "/api/proxy?__vp=/api/v1/bad%2fpath",
+      "/api/proxy?__vp=/api/v1/bad%5cpath",
+      "/api/proxy?__vp=/api/v1//double",
       "/api/proxy?__vp=/login",
     ]) {
       expect(resolveTargetPath(bad)).toBeNull();
