@@ -285,3 +285,91 @@ def test_migration_0003_upgrades_from_0002_preserving_data_and_least_privilege(t
         with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
             admin_conn.execute(f'DROP ROLE IF EXISTS "{role_name}";')
             admin_conn.execute(f'DROP ROLE IF EXISTS "{worker_role}";')
+
+
+@pytest.mark.integration
+def test_migration_repeated_role_reconciliation_under_non_superuser_admin():
+    suffix = uuid.uuid4().hex[:8]
+    mg_admin = f"mg_admin_{suffix}"
+    mg_admin_pw = f"MgAdm_{suffix}_Pw1!"
+    rt_role = f"rt_ns_{suffix}"
+    wk_role = f"wk_ns_{suffix}"
+    rogue_su = f"rogue_su_{suffix}"
+    db_name = f"mig_nonsuper_{suffix}"
+
+    admin_dsn, target_dsn = _admin_and_db_dsn(db_name)
+    parsed = urlparse(target_dsn)
+    mg_dsn = urlunparse(parsed._replace(netloc=f"{mg_admin}:{mg_admin_pw}@{parsed.hostname}:{parsed.port or 5432}"))
+
+    with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+        admin_conn.execute(
+            f"CREATE ROLE \"{mg_admin}\" WITH LOGIN NOSUPERUSER NOCREATEDB CREATEROLE "
+            f"INHERIT NOREPLICATION NOBYPASSRLS PASSWORD '{mg_admin_pw}';"
+        )
+        admin_conn.execute(f'CREATE DATABASE "{db_name}" OWNER "{mg_admin}";')
+        admin_conn.execute(
+            f'CREATE ROLE "{rogue_su}" WITH LOGIN SUPERUSER PASSWORD \'Rogue_{suffix}_1!\';'
+        )
+
+    try:
+        # 1st deploy as non-superuser managed admin (mirrors Neon neondb_owner)
+        assert run_migrations(conninfo=mg_dsn) == ["0001", "0002", "0003", "0004", "0005", "0006"]
+        with psycopg.connect(mg_dsn, autocommit=True) as conn:
+            ensure_runtime_role_privileges(conn, rt_role, "InitialRtPw1!", db_name)
+            ensure_worker_role_privileges(conn, wk_role, "InitialWkPw1!", db_name)
+            conn.execute(
+                "INSERT INTO urls (short_code, original_url) VALUES ('NeonId1', 'https://example.com/neon-idempotency');"
+            )
+
+        # 2nd deploy (repeated idempotent reconciliation with same passwords)
+        assert run_migrations(conninfo=mg_dsn) == []
+        with psycopg.connect(mg_dsn, autocommit=True) as conn:
+            ensure_runtime_role_privileges(conn, rt_role, "InitialRtPw1!", db_name)
+            ensure_worker_role_privileges(conn, wk_role, "InitialWkPw1!", db_name)
+
+        # 3rd deploy (password rotation under non-superuser without altering SUPERUSER bit)
+        with psycopg.connect(mg_dsn, autocommit=True) as conn:
+            ensure_runtime_role_privileges(conn, rt_role, "RotatedRtPw2!", db_name)
+            ensure_worker_role_privileges(conn, wk_role, "RotatedWkPw2!", db_name)
+
+        old_rt_dsn = urlunparse(parsed._replace(netloc=f"{rt_role}:InitialRtPw1!@{parsed.hostname}:{parsed.port or 5432}"))
+        new_rt_dsn = urlunparse(parsed._replace(netloc=f"{rt_role}:RotatedRtPw2!@{parsed.hostname}:{parsed.port or 5432}"))
+        new_wk_dsn = urlunparse(parsed._replace(netloc=f"{wk_role}:RotatedWkPw2!@{parsed.hostname}:{parsed.port or 5432}"))
+
+        with pytest.raises(psycopg.OperationalError):
+            with psycopg.connect(old_rt_dsn):
+                pass
+
+        with psycopg.connect(new_rt_dsn) as rt_conn:
+            row = rt_conn.execute(
+                "SELECT short_code, original_url FROM urls WHERE short_code = 'NeonId1';"
+            ).fetchone()
+            assert row == ("NeonId1", "https://example.com/neon-idempotency")
+            assert rt_conn.execute(
+                "SELECT has_table_privilege(%s, 'public.urls', 'DELETE');", (rt_role,)
+            ).fetchone()[0] is False
+            assert rt_conn.execute(
+                "SELECT has_table_privilege(%s, 'public.click_events', 'INSERT');", (rt_role,)
+            ).fetchone()[0] is False
+
+        with psycopg.connect(new_wk_dsn) as wk_conn:
+            assert wk_conn.execute(
+                "SELECT has_table_privilege(%s, 'public.click_events', 'INSERT');", (wk_role,)
+            ).fetchone()[0] is True
+            assert wk_conn.execute(
+                "SELECT has_table_privilege(%s, 'public.users', 'SELECT');", (wk_role,)
+            ).fetchone()[0] is False
+
+        # Non-superuser admin must fail closed if an existing target role holds SUPERUSER
+        with psycopg.connect(mg_dsn, autocommit=True) as conn:
+            with pytest.raises(MigrationError, match="SUPERUSER"):
+                ensure_runtime_role_privileges(conn, rogue_su, "ShouldFail1!", db_name)
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid();",
+                (db_name,),
+            )
+            admin_conn.execute(f'DROP DATABASE IF EXISTS "{db_name}";')
+            for r in (rt_role, wk_role, rogue_su, mg_admin):
+                admin_conn.execute(f'DROP ROLE IF EXISTS "{r}";')

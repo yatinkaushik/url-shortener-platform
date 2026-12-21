@@ -512,3 +512,80 @@ def test_analytics_ingest_timeout_does_not_fail_redirect_and_invalidates_health(
     assert ok is False
     assert invalidation_calls >= 1
 
+
+def test_reconcile_role_sql_under_non_superuser_omits_privileged_flags():
+    from app.core.exceptions import MigrationError
+    from app.db.migrate import _reconcile_role
+
+    class _FakeCursor:
+        def __init__(self, responses):
+            self._responses = list(responses)
+            self.executed: list[str] = []
+
+        def execute(self, query, _params=None):
+            if hasattr(query, "as_string"):
+                self.executed.append(query.as_string(None))
+            else:
+                self.executed.append(str(query))
+
+        def fetchone(self):
+            return self._responses.pop(0) if self._responses else None
+
+    # 1. Existing least-privilege role under non-superuser (e.g. Neon neondb_owner):
+    #    must only emit ALTER ROLE ... WITH PASSWORD ..., never NOSUPERUSER/NOREPLICATION/NOBYPASSRLS.
+    cur_alter = _FakeCursor(
+        [
+            (False, False, False),  # caller: non-superuser
+            (False, False, False, True, False, False, False),  # existing target role
+            (False, False, False, True, False, False, False),  # post-verify
+        ]
+    )
+    _reconcile_role(cur_alter, "shortener_app", "NewPass123!", inherit=False)
+    alter_sql = next(q for q in cur_alter.executed if q.startswith("ALTER ROLE"))
+    assert "NOSUPERUSER" not in alter_sql
+    assert "NOREPLICATION" not in alter_sql
+    assert "NOBYPASSRLS" not in alter_sql
+    assert "PASSWORD" in alter_sql
+
+    # 2. First-time CREATE ROLE under non-superuser omits privileged flags and verifies posture.
+    cur_create = _FakeCursor(
+        [
+            (False, False, False),  # caller: non-superuser
+            None,  # does not exist yet
+            (False, False, False, True, False, False, False),  # post-verify
+        ]
+    )
+    _reconcile_role(cur_create, "shortener_worker", "WkPass123!", inherit=False)
+    create_sql = next(q for q in cur_create.executed if q.startswith("CREATE ROLE"))
+    assert "LOGIN NOCREATEDB NOCREATEROLE NOINHERIT" in create_sql
+    assert "NOSUPERUSER" not in create_sql
+    assert "NOREPLICATION" not in create_sql
+    assert "NOBYPASSRLS" not in create_sql
+
+    # 3. Drifted non-privileged attributes (createdb/createrole/inherit) are reconciled safely.
+    cur_drift = _FakeCursor(
+        [
+            (False, False, False),
+            (False, True, True, False, True, False, False),  # drifted target
+            (False, False, False, True, False, False, False),  # post-verify
+        ]
+    )
+    _reconcile_role(cur_drift, "shortener_app", "Pass123!", inherit=False)
+    drift_sql = next(q for q in cur_drift.executed if q.startswith("ALTER ROLE"))
+    assert "LOGIN" in drift_sql
+    assert "NOINHERIT" in drift_sql
+    assert "NOCREATEDB" in drift_sql
+    assert "NOCREATEROLE" in drift_sql
+    assert "NOSUPERUSER" not in drift_sql
+
+    # 4. Existing role with SUPERUSER / REPLICATION / BYPASSRLS fails closed under non-superuser.
+    for bad_target, expected_msg in (
+        ((True, False, False, True, False, False, False), "SUPERUSER"),
+        ((False, False, False, True, False, True, False), "REPLICATION"),
+        ((False, False, False, True, False, False, True), "BYPASSRLS"),
+    ):
+        cur_bad = _FakeCursor([(False, False, False), bad_target])
+        with pytest.raises(MigrationError, match=expected_msg):
+            _reconcile_role(cur_bad, "shortener_app", "Pass123!", inherit=False)
+
+
