@@ -19,7 +19,7 @@ This guide documents deploying the **URL Shortener Platform** across four zero-c
 | **Redis (TLS)** | **Upstash Free** | **1 database/account**, `250 MB` RAM, **`500,000` commands/mo**, `10 GB/mo`, TLS (`rediss://`), supports Lua & `XAUTOCLAIM` | Single Upstash DB shared safely via non-overlapping prefixes (`url:*`, `ratelimit:*`, `analytics:*`). Uses cross-region TLS timeouts (`REDIS_SOCKET_TIMEOUT_SECONDS=5.0`, `ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS=5.0`, `ANALYTICS_INGEST_TIMEOUT_SECONDS=2.0`), bounded readiness caching (`HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS=60.0`), and event-driven `run_embedded_loop()` (`ANALYTICS_BACKLOG_METRICS_ENABLED=false`, `ANALYTICS_WORKER_POLL_INTERVAL_SECONDS=300`) instead of aggressive idle polling. |
 | **Observability** | **Local Only** | Prometheus & Grafana kept local | `METRICS_ENABLED=false` returns `404` on `/metrics` publicly in cloud; Grafana & Prometheus remain in `docker-compose.yml --profile monitoring`. |
 
-> **Important Email Verification Constraint (₹0 / No Custom Domain):** Free HTTPS transactional email APIs (e.g., Resend Free: `3,000` emails/month, `100`/day) require DNS verification (DKIM/SPF) on a custom domain before sending emails to arbitrary recipients. Since free provider subdomains (`*.vercel.app`, `*.onrender.com`) do not provide custom DNS control, cloud mode defaults to **`REGISTRATION_MODE=invite_only`** (or **`disabled`**) so public visitors cannot create unverified accounts while portfolio reviewers can test account dashboards cleanly with an invitation code.
+> **Email Verification & Live Registration Note (₹0 / No Custom Domain):** Free HTTPS transactional email APIs (e.g., Resend Free: `3,000` emails/month, `100`/day) require DNS verification (DKIM/SPF) on a custom domain before sending emails to arbitrary recipients. The template defaults to `REGISTRATION_MODE=invite_only` (or `disabled`) for restricted demos; the current live portfolio deployment has **open registration (`REGISTRATION_MODE=open`)** enabled by the owner, without email ownership verification or password recovery.
 
 ---
 
@@ -91,7 +91,9 @@ python scripts/init_cloud_env.py --generate-secrets
 
 ## 5. Manual Credential Rotation & Rollback Instructions
 
-### Credential Rotation (Zero Secrets in Git)
+### Credential Rotation (Zero Secrets in Git — Deferred Action Item)
+
+> **Status:** Cloud credential rotation has been deferred by the project owner and remains an outstanding security maintenance task.
 
 If any cloud credential was ever pasted into a chat, screenshot, log export, or shared note, rotate it directly in the provider dashboard (never commit credentials to Git):
 
