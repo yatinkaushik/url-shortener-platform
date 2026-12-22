@@ -1,3 +1,4 @@
+import hmac
 from typing import Optional
 from uuid import UUID
 
@@ -39,6 +40,10 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 def _auth_mode() -> str:
     return "production" if settings.is_production else "local_dev"
+
+
+def _registration_mode() -> str:
+    return settings.REGISTRATION_MODE
 
 
 def _set_session_cookie(response: Response, raw_token: str) -> None:
@@ -121,6 +126,7 @@ def get_current_auth(
             user=None,
             csrf_token=csrf_token,
             auth_mode=_auth_mode(),
+            registration_mode=_registration_mode(),
         )
 
     csrf_token = issue_session_csrf_token(auth.session_id, auth.csrf_secret)
@@ -129,6 +135,7 @@ def get_current_auth(
         user=UserResponse(email=auth.email, created_at=auth.user_created_at),
         csrf_token=csrf_token,
         auth_mode=_auth_mode(),
+        registration_mode=_registration_mode(),
     )
 
 
@@ -155,6 +162,23 @@ def register(
 ):
     """Create a new local account with Argon2id hashing and rotated opaque session."""
     set_no_store_headers(response)
+    if settings.REGISTRATION_MODE == "disabled":
+        AUTH_EVENTS_TOTAL.labels(action="register", outcome="disabled").inc()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled for this deployment.",
+        )
+    if settings.REGISTRATION_MODE == "invite_only":
+        expected_code = (settings.REGISTRATION_INVITE_CODE or "").strip()
+        supplied_code = (payload.invite_code or "").strip()
+        if not expected_code or not hmac.compare_digest(
+            supplied_code.encode("utf-8"), expected_code.encode("utf-8")
+        ):
+            AUTH_EVENTS_TOTAL.labels(action="register", outcome="invite_rejected").inc()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A valid invitation code is required to create an account.",
+            )
     prior_hash = get_optional_raw_token_hash(request)
     raw_token, csrf_token, auth_ctx = auth_service.register_user(
         normalized_email=payload.email,
@@ -169,6 +193,7 @@ def register(
         user=UserResponse(email=auth_ctx.email, created_at=auth_ctx.user_created_at),
         csrf_token=csrf_token,
         auth_mode=_auth_mode(),
+        registration_mode=_registration_mode(),
     )
 
 
@@ -218,6 +243,7 @@ def login(
         user=UserResponse(email=auth_ctx.email, created_at=auth_ctx.user_created_at),
         csrf_token=csrf_token,
         auth_mode=_auth_mode(),
+        registration_mode=_registration_mode(),
     )
 
 
@@ -238,6 +264,7 @@ def logout(
         user=None,
         csrf_token=fresh_pre_csrf,
         auth_mode=_auth_mode(),
+        registration_mode=_registration_mode(),
     )
 
 

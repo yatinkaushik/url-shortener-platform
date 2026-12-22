@@ -116,10 +116,14 @@ export async function fetchCsrfToken() {
   return apiRequest("/api/v1/auth/csrf", { method: "GET" });
 }
 
-export async function registerAccount({ email, password, csrfToken }) {
+export async function registerAccount({ email, password, inviteCode, csrfToken }) {
+  const payload = { email, password };
+  if (inviteCode) {
+    payload.invite_code = inviteCode;
+  }
   return apiRequest("/api/v1/auth/register", {
     method: "POST",
-    body: { email, password },
+    body: payload,
     csrfToken,
   });
 }

@@ -14,6 +14,7 @@ export function AuthProvider({ children }) {
   const [authenticated, setAuthenticated] = useState(false);
   const [csrfToken, setCsrfToken] = useState(null);
   const [authMode, setAuthMode] = useState("local_dev");
+  const [registrationMode, setRegistrationMode] = useState("open");
   const [loading, setLoading] = useState(true);
   const [sessionNotice, setSessionNotice] = useState(null);
 
@@ -25,6 +26,9 @@ export function AuthProvider({ children }) {
     }
     if (statusData?.auth_mode) {
       setAuthMode(statusData.auth_mode);
+    }
+    if (statusData?.registration_mode) {
+      setRegistrationMode(statusData.registration_mode);
     }
   }, []);
 
@@ -73,9 +77,9 @@ export function AuthProvider({ children }) {
   }, [csrfToken]);
 
   const register = useCallback(
-    async ({ email, password }) => {
+    async ({ email, password, inviteCode }) => {
       const token = await ensureCsrf();
-      const data = await registerAccount({ email, password, csrfToken: token });
+      const data = await registerAccount({ email, password, inviteCode, csrfToken: token });
       setSessionNotice(null);
       applyAuthStatus(data);
       return data;
@@ -139,6 +143,7 @@ export function AuthProvider({ children }) {
     authenticated,
     csrfToken,
     authMode,
+    registrationMode,
     loading,
     sessionNotice,
     register,

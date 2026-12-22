@@ -1,0 +1,113 @@
+# Render Blueprint for zero-cost portfolio deployment (Render Free Web Service).
+# Connect Neon Free PostgreSQL and Upstash Free Redis via Render's Secret Environment Variables UI.
+# Note: preDeployCommand is a paid Render feature and is intentionally omitted; idempotent
+# startup migrations run before Uvicorn binds $PORT when RUN_MIGRATIONS_BEFORE_START=true.
+services:
+  - type: web
+    name: url-shortener-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    branch: deploy/free-cloud
+    healthCheckPath: /ready
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: UVICORN_WORKERS
+        value: "1"
+      - key: RUN_MIGRATIONS_BEFORE_START
+        value: "true"
+      - key: RUN_MIGRATIONS_ON_STARTUP
+        value: "false"
+      - key: ENABLE_API_DOCS
+        value: "false"
+      - key: METRICS_ENABLED
+        value: "false"
+      - key: ANALYTICS_BACKLOG_METRICS_ENABLED
+        value: "false"
+      - key: ANALYTICS_ENABLED
+        value: "true"
+      - key: EMBEDDED_ANALYTICS_WORKER_ENABLED
+        value: "true"
+      - key: ANALYTICS_WORKER_POLL_INTERVAL_SECONDS
+        value: "300"
+      - key: ANALYTICS_STREAM_MAXLEN
+        value: "2000"
+      - key: ANALYTICS_DLQ_MAXLEN
+        value: "200"
+      - key: ANALYTICS_RETENTION_DAYS
+        value: "30"
+      - key: DEFAULT_CACHE_TTL_SECONDS
+        value: "86400"
+      - key: CACHE_NEGATIVE_TTL_SECONDS
+        value: "30"
+      - key: DB_POOL_MIN_SIZE
+        value: "1"
+      - key: DB_POOL_MAX_SIZE
+        value: "5"
+      - key: DB_POOL_TIMEOUT_SECONDS
+        value: "15.0"
+      - key: DB_CONNECT_TIMEOUT_SECONDS
+        value: "15"
+      - key: ANALYTICS_DB_POOL_MIN_SIZE
+        value: "1"
+      - key: ANALYTICS_DB_POOL_MAX_SIZE
+        value: "2"
+      - key: ANALYTICS_DB_POOL_TIMEOUT_SECONDS
+        value: "5.0"
+      - key: REDIS_SOCKET_TIMEOUT_SECONDS
+        value: "5.0"
+      - key: ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS
+        value: "5.0"
+      - key: ANALYTICS_INGEST_TIMEOUT_SECONDS
+        value: "2.0"
+      - key: HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS
+        value: "60.0"
+      - key: PROXY_TRUST_MODE
+        value: render_edge
+      - key: REQUIRE_EDGE_PROXY_SECRET
+        value: "false"
+      - key: ALLOW_LOCAL_DESTINATION_URLS
+        value: "false"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: lax
+      - key: CORS_ALLOW_CREDENTIALS
+        value: "false"
+      - key: REGISTRATION_MODE
+        value: invite_only
+      - key: LOG_FORMAT
+        value: json
+      - key: LOG_LEVEL
+        value: INFO
+      # Provider-supplied / secret variables (set in Render Dashboard, never committed):
+      - key: MIGRATION_DATABASE_URL
+        sync: false
+      - key: APP_DB_USER
+        value: shortener_app
+      - key: APP_DB_PASSWORD
+        sync: false
+      - key: WORKER_DB_USER
+        value: shortener_worker
+      - key: WORKER_DB_PASSWORD
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: WORKER_DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: SHORT_BASE_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: REGISTRATION_INVITE_CODE
+        sync: false
+      - key: EDGE_PROXY_SECRET
+        sync: false
+      - key: CSRF_SECRET_KEY
+        generateValue: true
+      - key: ANALYTICS_HMAC_SECRET
+        generateValue: true

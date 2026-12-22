@@ -1,10 +1,13 @@
 import ipaddress
 import logging
+import os
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.health import router as health_router
@@ -30,9 +33,10 @@ from app.core.metrics import (
     normalize_http_route,
     render_metrics,
 )
-from app.core.rate_limiter import _normalize_ip
+from app.core.rate_limiter import _normalize_ip, edge_proxy_verified
 from app.db.connection import close_resources, open_db_pool
 from app.db.migrate import run_migrations
+from app.workers.analytics_worker import AnalyticsWorker
 
 configure_logging(
     service_name="backend",
@@ -69,15 +73,42 @@ def _pre_route_bucket(raw_path: str) -> str:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info("Starting %s (env=%s)...", settings.APP_NAME, settings.APP_ENV)
+    embedded_worker = None
+    embedded_thread = None
     try:
         if settings.RUN_MIGRATIONS_ON_STARTUP:
             run_migrations()
         open_db_pool()
+        if settings.ANALYTICS_ENABLED and settings.EMBEDDED_ANALYTICS_WORKER_ENABLED:
+            worker_count_raw = (os.environ.get("UVICORN_WORKERS") or "1").strip()
+            if worker_count_raw != "1":
+                logger.warning(
+                    "Skipping embedded analytics consumer because UVICORN_WORKERS=%s (requires 1 worker).",
+                    worker_count_raw,
+                )
+            else:
+                embedded_worker = AnalyticsWorker(
+                    db_conninfo=settings.worker_database_conninfo,
+                    consumer_name="embedded-consumer-1",
+                    metrics_port=0,
+                    idle_poll_seconds=settings.ANALYTICS_WORKER_POLL_INTERVAL_SECONDS,
+                    backlog_metrics_enabled=settings.ANALYTICS_BACKLOG_METRICS_ENABLED,
+                )
+                embedded_thread = threading.Thread(
+                    target=embedded_worker.run_embedded_loop,
+                    name="analytics-embedded-consumer",
+                    daemon=True,
+                )
+                embedded_thread.start()
         yield
     except Exception as exc:
         logger.error("Application startup failed: %s", type(exc).__name__)
         raise
     finally:
+        if embedded_worker is not None:
+            embedded_worker.request_stop()
+        if embedded_thread is not None and embedded_thread.is_alive():
+            embedded_thread.join(timeout=5.0)
         logger.info("Shutting down database and Redis resources...")
         close_resources()
         mark_worker_dead()
@@ -119,7 +150,17 @@ def create_app() -> FastAPI:
         status_code = 500
         HTTP_REQUESTS_IN_PROGRESS.labels(route=in_progress_bucket).inc()
         try:
-            response = await call_next(request)
+            if (
+                settings.REQUIRE_EDGE_PROXY_SECRET
+                and raw_path not in {"/live", "/ready", "/health"}
+                and not edge_proxy_verified(request)
+            ):
+                response = JSONResponse(
+                    status_code=403,
+                    content={"detail": "Direct origin access is disabled."},
+                )
+            else:
+                response = await call_next(request)
             status_code = response.status_code
         finally:
             HTTP_REQUESTS_IN_PROGRESS.labels(route=in_progress_bucket).dec()

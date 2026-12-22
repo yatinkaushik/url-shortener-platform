@@ -48,6 +48,11 @@ def _trip_circuit() -> None:
     CACHE_CIRCUIT_BREAKER_OPEN.set(1)
     if not already_open:
         CACHE_CIRCUIT_BREAKER_EVENTS_TOTAL.labels(event="opened").inc()
+    try:
+        from app.api.health import invalidate_redis_health_cache
+        invalidate_redis_health_cache()
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)

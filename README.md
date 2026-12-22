@@ -2,8 +2,12 @@
 
 [![CI](https://github.com/yatinkaushik/url-shortener-platform/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yatinkaushik/url-shortener-platform/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-black?logo=vercel)](https://url-shortener-platform-bice.vercel.app)
 
-A security-hardened, observable, containerized URL shortening platform built with **FastAPI**, **React 19 + Vite**, **PostgreSQL 17**, **triple-isolated Redis 7**, **Nginx**, **Prometheus**, and **Grafana**.
+A security-hardened, observable, containerized URL shortening platform built with **FastAPI**, **React 19 + Vite**, **PostgreSQL**, **Redis**, **Nginx**, **Prometheus**, and **Grafana** — deployed at **₹0** across Vercel Hobby, Render Free, Neon Free, and Upstash Free, and fully runnable locally via Docker Compose.
+
+> **Live Portfolio Demo:** [https://url-shortener-platform-bice.vercel.app](https://url-shortener-platform-bice.vercel.app)
+> *(First request after 15 minutes of inactivity may take `~30–60s` while the Render Free backend wakes from hibernation.)*
 
 ---
 
@@ -45,6 +49,8 @@ A security-hardened, observable, containerized URL shortening platform built wit
 
 ## Architecture Overview
 
+### Local Docker Compose Topology (Full Observability)
+
 ```mermaid
 flowchart LR
     Client["Client"] -->|"127.0.0.1:8081"| Nginx["Nginx Gateway"]
@@ -62,11 +68,28 @@ flowchart LR
     Grafana["Grafana (--profile monitoring)"] --> Prom
 ```
 
-For detailed container topology, PostgreSQL schema, triple-Redis isolation rationale, and all 9 sequence diagrams, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [Architecture Decision Records](docs/adr/README.md).
+### Free Cloud Portfolio Topology (`deploy/free-cloud`, ₹0)
+
+```mermaid
+flowchart LR
+    User["Browser"] -->|"HTTPS"| VercelCDN["Vercel Hobby CDN (React + Vite)"]
+    User -->|"HTTPS /api/* & /{code}"| Proxy["Vercel Serverless Proxy (frontend/api/proxy.js)"]
+    Proxy -->|"X-Edge-Proxy-Secret + X-Vercel-Forwarded-For"| Render["Render Free Web Service (FastAPI x1 + Embedded Consumer)"]
+    Render -->|"TLS (shortener_app / shortener_worker)"| Neon["Neon Free PostgreSQL 18"]
+    Render -->|"TLS (rediss:// namespaced prefixes)"| Upstash["Upstash Free Redis"]
+```
+
+- **Authenticated Edge Proxy:** Static routes stay on Vercel's CDN (`0` function invocations). Dynamic `/api/*`, `/health`, `/ready`, `/live`, and short-code routes pass through [frontend/api/proxy.js](frontend/api/proxy.js), which strips spoofable forwarding headers, injects `X-Vercel-Forwarded-For` + `X-Edge-Proxy-Secret`, preserves `HttpOnly` cookies & `302` redirects (`redirect: "manual"`), and enforces a `128 KB` body cap.
+- **Direct Origin Lock:** Render runs with `REQUIRE_EDGE_PROXY_SECRET=true`, rejecting unauthenticated direct `onrender.com` calls with `HTTP 403` while allowing `/live`, `/ready`, and `/health` for internal health checks.
+- **Live Registration Mode:** Open registration (`REGISTRATION_MODE=open`) is currently enabled on the live demo (`invite_only` and `disabled` modes are also supported via environment configuration).
+
+For detailed local container topology, PostgreSQL schema, triple-Redis isolation rationale, and all 9 sequence diagrams, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/CLOUD_DEPLOYMENT.md](docs/CLOUD_DEPLOYMENT.md), and [Architecture Decision Records](docs/adr/README.md).
 
 ---
 
-## Quick Start
+## Deployment Instructions
+
+### 1. Local Docker Compose (Recommended for Full Observability)
 
 ```bash
 # 1. Generate cryptographically random local secrets in .env (never overwrites existing .env)
@@ -81,6 +104,15 @@ docker compose --profile monitoring up -d --wait
 # Safe stop (preserves PostgreSQL and Redis volumes — NEVER use `down -v` on primary data)
 docker compose stop
 ```
+
+### 2. Free-Tier Cloud Deployment (Vercel + Render + Neon + Upstash)
+
+See the complete step-by-step guide in [docs/CLOUD_DEPLOYMENT.md](docs/CLOUD_DEPLOYMENT.md) and template [cloud.env.example](cloud.env.example):
+
+1. Provision **Neon Free PostgreSQL** (`?sslmode=require`) and **Upstash Free Redis** (`rediss://`).
+2. Generate distinct secrets locally with `python scripts/init_cloud_env.py --generate-secrets` (never commit them).
+3. Deploy the backend to **Render Free** using [render.yaml](render.yaml) (tracks branch `deploy/free-cloud`; runs pre-start idempotent migrations `0001`–`0006` and non-superuser-safe role reconciliation for `shortener_app` & `shortener_worker`).
+4. Deploy `frontend/` to **Vercel Hobby** (uses [frontend/vercel.json](frontend/vercel.json) + [frontend/api/proxy.js](frontend/api/proxy.js)), set `BACKEND_ORIGIN`, `EDGE_PROXY_SECRET`, and `PROXY_REQUIRE_SECRET=true`, leave `VITE_API_BASE_URL` empty, then set `REQUIRE_EDGE_PROXY_SECRET=true` on Render.
 
 ### Local Service URLs
 
@@ -117,7 +149,21 @@ Historical isolated measurements captured against a **10k-URL / 100k-click-event
 
 ## Testing & Verification
 
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for isolated test, synthetic benchmark, backup/restore, and GitHub Actions CI workflows ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+Latest verified results on the published deployment commit (`a70a29f`, GitHub Actions CI run [`50870296357`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/50870296357) — **6/6 jobs passed**):
+
+| Suite / Gate | Result |
+|---|---|
+| **Backend unit tests** | `132 passed, 1 skipped, 45 deselected, 2 warnings` (`4.34s`) |
+| **Backend integration + coverage** | **`177 passed, 1 skipped, 2 warnings` (`8.03s`), `91.66%` coverage** (gate: `90%`) |
+| **Frontend lint (`oxlint`)** | `0 warnings, 0 errors` (37 files) |
+| **Frontend unit tests (`vitest`)** | `6 files / 29 passed` (`73.02%` local / `72.96%` CI statement coverage; incl. `VercelProxy.test.js`) |
+| **Frontend production build (`vite 8.4.4`)** | `dist/assets/index-CvV6LrF9.js` (`284.78 kB` / `88.21 kB` gzip) |
+| **Dependency & secret scans** | `pip-audit`: `0` vulnerabilities · `npm audit` (prod + dev): `0` vulnerabilities · Gitleaks: `28 commits scanned, no leaks found` |
+| **Observability & fresh install** | `22` Prometheus rules valid, Phase 9 observability & failure-injection suite passed, clean export fresh install healthy |
+| **Post-activation live security checks** | Direct Render API/redirect/`/metrics` → `403` (`/live`, `/ready`, `/health` → `200`); Vercel `/api/v1/shorten` → exact `10 req/min` (`[201, 409×9, 429]`, forged forwarding headers blocked) |
+| **Manual live E2E verification** | Verified by owner: registration, login, URL creation, custom aliases, QR codes, redirects, analytics, URL management, and logout |
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local isolated test, benchmark, backup/restore, and CI workflows ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
 ---
 
@@ -131,16 +177,19 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for isolated test, synthetic benchm
 │   ├── ARCHITECTURE.md       # System diagrams, component boundaries & 9 sequence flows
 │   ├── API.md                # Versioned endpoints, cookies, CSRF, headers & CLI examples
 │   ├── DEPLOYMENT.md         # Local ops, backup/restore drills, prod Compose prerequisites
+│   ├── CLOUD_DEPLOYMENT.md   # Zero-cost cloud guide (Vercel, Render, Neon, Upstash) & rotation
 │   ├── PERFORMANCE.md        # Phase 6, 8 & 9 verified benchmarks & saturation limits
 │   ├── PORTFOLIO.md          # Technical summary & architectural walkthrough reference
 │   ├── SLO.md                # Provisional 30-day SLIs/SLOs & error budget policy
 │   ├── adr/                  # Architecture Decision Records (0001–0015)
 │   ├── runbooks/             # 16 operational incident runbooks + index
 │   └── screenshots/          # Sanitized desktop, mobile, Grafana & Prometheus captures
-├── frontend/                 # React 19 + Vite SPA, Vitest + axe tests, oxlint config
+├── frontend/                 # React 19 + Vite SPA, Vercel serverless proxy (api/proxy.js), Vitest + axe
 ├── infrastructure/monitoring/# Prometheus config, 22 alert/SLI rules, Grafana provisioning & 5 dashboards
 ├── nginx/                    # Local dev gateway (nginx.conf) & TLS-upstream prod config (nginx.prod.conf)
-├── scripts/init_env.py       # Cross-platform secret generator & validator CLI
+├── render.yaml               # Render Free Blueprint (tracks deploy/free-cloud)
+├── cloud.env.example         # Cloud environment template (placeholders only)
+├── scripts/                  # Secret generator & validator CLIs (init_env.py, init_cloud_env.py)
 └── tests/                    # Isolated test/bench/monitoring Compose, API/E2E, Lighthouse & resilience suites
 ```
 
@@ -149,14 +198,19 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for isolated test, synthetic benchm
 ## Documentation Links
 
 - [Architecture & Sequence Diagrams](docs/ARCHITECTURE.md) · [ADRs](docs/adr/README.md) · [HTTP API Reference](docs/API.md)
-- [Performance Benchmarks](docs/PERFORMANCE.md) · [Deployment & Disaster Recovery](docs/DEPLOYMENT.md) · [Security Threat Model](SECURITY.md)
+- [Performance Benchmarks](docs/PERFORMANCE.md) · [Deployment & DR](docs/DEPLOYMENT.md) · [Free Cloud Guide](docs/CLOUD_DEPLOYMENT.md) · [Security Threat Model](SECURITY.md)
 - [SLOs](docs/SLO.md) · [Operational Runbooks](docs/runbooks/README.md) · [Portfolio Summary](docs/PORTFOLIO.md)
 - [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Final Project Report](PROJECT_FINAL_REPORT.md)
 
 ---
 
-## Deployment Limitations & License
+## Free-Tier Limitations, Outstanding Security Tasks & License
 
-- **Local Portfolio Baseline Only:** Designed for local containerized evaluation (`127.0.0.1:8081`). Unrestricted public Internet deployment requires external HTTPS termination + HSTS (`docker-compose.prod.yml`), Redis `--requirepass`/TLS, email ownership verification/password recovery, URL phishing reputation checks, and off-host backups (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#remaining-public-deployment-prerequisites)).
+- **Render Free (Backend, Oregon):** `512 MB` RAM, `0.1` vCPU, `750` instance hrs/mo, `5 GB/mo` egress, spins down after `15m` idle (**`~30–60s` cold start**; `45.1s` observed live wake). `UVICORN_WORKERS=1` runs a single embedded event-driven analytics consumer.
+- **Neon Free (PostgreSQL 18, Singapore):** `1 GB` storage, `100 CU-hr/mo` (~`400` active hrs/mo at `0.25 CU`), auto-suspends after `5m` idle (`0.5–2s` wake). Do **not** attach 24/7 external uptime pingers, as frequent health checks keep compute awake and deplete `CU-hr`.
+- **Upstash Free (Redis TLS, Mumbai):** `1` database, `250 MB` RAM, **`500,000` commands/mo**. A `60s` readiness check cache and event-driven worker polling keep idle usage low; heavy crawler traffic can consume command quota.
+- **Vercel Hobby (Frontend + Proxy):** `100 GB/mo` transfer, `1M` CDN & Function invocations/mo, `1` free WAF rate-limit rule.
+- **Functional & Security Trade-offs:** Open registration is enabled for the portfolio demo without email ownership verification or password recovery (free subdomains lack custom DNS for DKIM/SPF). Standard IP-based rate limiting shares buckets across users behind the same NAT/CGNAT IP, and the fixed-window Lua limiter permits up to `2×` bursts across window boundaries. Prometheus & Grafana remain local-only (`--profile monitoring`).
+- **Outstanding Security Task (Deferred):** Credential rotation for cloud environment secrets has been deferred by the project owner and remains an open operational action item. Follow [docs/CLOUD_DEPLOYMENT.md](docs/CLOUD_DEPLOYMENT.md#5-manual-credential-rotation--rollback-instructions) directly in provider dashboards when rotating.
 - **License:** Licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Yatin Kaushik`).
 - **Author & Attribution:** Created by **Yatin Kaushik** (`@yatinkaushik`).

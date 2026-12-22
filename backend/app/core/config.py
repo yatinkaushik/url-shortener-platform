@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     APP_ENV: Literal["development", "testing", "production"] = "development"
 
     DATABASE_URL: Optional[str] = Field(default=None, repr=False)
+    MIGRATION_DATABASE_URL: Optional[str] = Field(default=None, repr=False)
+    WORKER_DATABASE_URL: Optional[str] = Field(default=None, repr=False)
     POSTGRES_HOST: str = "postgres"
     POSTGRES_PORT: int = Field(default=5432, ge=1, le=65535)
     POSTGRES_DB: Optional[str] = None
@@ -81,6 +83,13 @@ class Settings(BaseSettings):
     TRUSTED_PROXY_CIDRS: str = (
         "127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
     )
+    PROXY_TRUST_MODE: Literal["nginx", "render_edge"] = "nginx"
+    EDGE_PROXY_SECRET: Optional[str] = Field(default=None, repr=False)
+    REQUIRE_EDGE_PROXY_SECRET: bool = False
+
+    # Account registration policy (supports invite-only or disabled mode for public demos)
+    REGISTRATION_MODE: Literal["open", "invite_only", "disabled"] = "open"
+    REGISTRATION_INVITE_CODE: Optional[str] = Field(default=None, repr=False)
 
     # Password hashing (OWASP Argon2id interactive baseline, bounded for container RAM)
     ARGON2_TIME_COST: int = Field(default=2, ge=1, le=10)
@@ -125,11 +134,16 @@ class Settings(BaseSettings):
 
     # Phase 6: Click analytics configuration
     ANALYTICS_ENABLED: bool = True
+    EMBEDDED_ANALYTICS_WORKER_ENABLED: bool = False
+    ANALYTICS_WORKER_POLL_INTERVAL_SECONDS: float = Field(default=1.0, gt=0.0, le=3600.0)
+    ANALYTICS_BACKLOG_METRICS_ENABLED: bool = True
     ANALYTICS_HMAC_SECRET: str = Field(
         default="dev-local-analytics-hmac-key-not-for-prod-32",
         repr=False,
     )
-    ANALYTICS_INGEST_TIMEOUT_SECONDS: float = Field(default=0.35, gt=0.0, le=5.0)
+    ANALYTICS_INGEST_TIMEOUT_SECONDS: float = Field(default=0.35, gt=0.0, le=15.0)
+    ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS: Optional[float] = Field(default=None, gt=0.0, le=30.0)
+    HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS: float = Field(default=0.0, ge=0.0, le=300.0)
     ANALYTICS_STREAM_NAME: str = "analytics:clicks"
     ANALYTICS_DLQ_STREAM_NAME: str = "analytics:clicks:dlq"
     ANALYTICS_CONSUMER_GROUP: str = "analytics_workers"
@@ -217,10 +231,23 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Database configuration missing: set DATABASE_URL or POSTGRES_USER/POSTGRES_PASSWORD/POSTGRES_DB."
             )
-        if has_dsn:
-            parsed_db = urlparse(self.DATABASE_URL.strip())
-            if parsed_db.scheme not in {"postgresql", "postgres"} or not parsed_db.hostname:
-                raise ValueError("DATABASE_URL must be a valid postgresql:// URI.")
+        for dsn_val in (self.DATABASE_URL, self.MIGRATION_DATABASE_URL, self.WORKER_DATABASE_URL):
+            if dsn_val and dsn_val.strip():
+                parsed_db = urlparse(dsn_val.strip())
+                if parsed_db.scheme not in {"postgresql", "postgres"} or not parsed_db.hostname:
+                    raise ValueError("Database URL must be a valid postgresql:// URI.")
+        if self.REGISTRATION_MODE == "invite_only":
+            invite = (self.REGISTRATION_INVITE_CODE or "").strip()
+            if len(invite) < 8:
+                raise ValueError(
+                    "REGISTRATION_INVITE_CODE must be at least 8 characters when REGISTRATION_MODE='invite_only'."
+                )
+        if self.REQUIRE_EDGE_PROXY_SECRET:
+            edge_secret = (self.EDGE_PROXY_SECRET or "").strip()
+            if len(edge_secret) < 16:
+                raise ValueError(
+                    "EDGE_PROXY_SECRET must be at least 16 characters when REQUIRE_EDGE_PROXY_SECRET=true."
+                )
         if self.SESSION_IDLE_TTL_SECONDS > self.SESSION_ABSOLUTE_TTL_SECONDS:
             raise ValueError("SESSION_IDLE_TTL_SECONDS cannot exceed SESSION_ABSOLUTE_TTL_SECONDS.")
         if self.PASSWORD_MIN_LENGTH > self.PASSWORD_MAX_LENGTH:
@@ -254,6 +281,48 @@ class Settings(BaseSettings):
     @property
     def effective_analytics_redis_url(self) -> str:
         return self.ANALYTICS_REDIS_URL or self.REDIS_URL
+
+    @property
+    def effective_redis_socket_timeout_seconds(self) -> float:
+        if "REDIS_SOCKET_TIMEOUT_SECONDS" in self.model_fields_set:
+            return self.REDIS_SOCKET_TIMEOUT_SECONDS
+        if self.PROXY_TRUST_MODE == "render_edge" or self.REDIS_URL.startswith("rediss://"):
+            return max(self.REDIS_SOCKET_TIMEOUT_SECONDS, 5.0)
+        return self.REDIS_SOCKET_TIMEOUT_SECONDS
+
+    @property
+    def effective_analytics_socket_timeout_seconds(self) -> float:
+        if "ANALYTICS_INGEST_TIMEOUT_SECONDS" in self.model_fields_set:
+            return self.ANALYTICS_INGEST_TIMEOUT_SECONDS
+        if (
+            self.PROXY_TRUST_MODE == "render_edge"
+            or self.effective_analytics_redis_url.startswith("rediss://")
+        ):
+            return max(self.ANALYTICS_INGEST_TIMEOUT_SECONDS, 2.5)
+        return self.ANALYTICS_INGEST_TIMEOUT_SECONDS
+
+    @property
+    def effective_analytics_connect_timeout_seconds(self) -> float:
+        if self.ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS is not None:
+            return self.ANALYTICS_REDIS_CONNECT_TIMEOUT_SECONDS
+        if (
+            self.effective_analytics_redis_url == self.REDIS_URL
+            or self.PROXY_TRUST_MODE == "render_edge"
+            or self.effective_analytics_redis_url.startswith("rediss://")
+        ):
+            return max(
+                self.effective_analytics_socket_timeout_seconds,
+                self.effective_redis_socket_timeout_seconds,
+            )
+        return self.effective_analytics_socket_timeout_seconds
+
+    @property
+    def effective_health_check_redis_cache_ttl_seconds(self) -> float:
+        if "HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS" in self.model_fields_set:
+            return float(self.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS)
+        if self.PROXY_TRUST_MODE == "render_edge":
+            return 60.0
+        return float(self.HEALTH_CHECK_REDIS_CACHE_TTL_SECONDS)
 
     @property
     def effective_cookie_secure(self) -> bool:
@@ -298,6 +367,18 @@ class Settings(BaseSettings):
             f"postgresql://{encoded_user}:{encoded_pw}"
             f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{encoded_db}"
         )
+
+    @property
+    def migration_conninfo(self) -> str:
+        if self.MIGRATION_DATABASE_URL and self.MIGRATION_DATABASE_URL.strip():
+            return self.MIGRATION_DATABASE_URL.strip()
+        return self.database_conninfo
+
+    @property
+    def worker_database_conninfo(self) -> str:
+        if self.WORKER_DATABASE_URL and self.WORKER_DATABASE_URL.strip():
+            return self.WORKER_DATABASE_URL.strip()
+        return self.database_conninfo
 
 
 def get_settings() -> Settings:

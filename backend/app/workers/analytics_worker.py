@@ -20,6 +20,11 @@ from app.db.analytics_repository import (
     insert_click_events_batch,
     prune_expired_click_events_before,
 )
+from app.services.analytics_ingest import (
+    clear_analytics_wakeup,
+    notify_analytics_consumer,
+    wait_for_analytics_event,
+)
 
 configure_logging(
     service_name="analytics_worker",
@@ -202,11 +207,23 @@ class AnalyticsWorker:
         analytics_redis_url: Optional[str] = None,
         consumer_name: Optional[str] = None,
         metrics_port: int = 0,
+        idle_poll_seconds: Optional[float] = None,
+        backlog_metrics_enabled: Optional[bool] = None,
     ) -> None:
-        self.db_conninfo = db_conninfo or settings.database_conninfo
+        self.db_conninfo = db_conninfo or settings.worker_database_conninfo
         self.redis_url = analytics_redis_url or settings.effective_analytics_redis_url
         self.consumer_name = consumer_name or f"worker-{os.getpid()}"
         self.metrics_port = metrics_port
+        self.idle_poll_seconds = (
+            float(idle_poll_seconds)
+            if idle_poll_seconds is not None
+            else float(settings.ANALYTICS_WORKER_POLL_INTERVAL_SECONDS)
+        )
+        self.backlog_metrics_enabled = (
+            bool(backlog_metrics_enabled)
+            if backlog_metrics_enabled is not None
+            else bool(settings.ANALYTICS_BACKLOG_METRICS_ENABLED)
+        )
         self.stream_name = settings.ANALYTICS_STREAM_NAME
         self.dlq_name = settings.ANALYTICS_DLQ_STREAM_NAME
         self.group_name = settings.ANALYTICS_CONSUMER_GROUP
@@ -223,8 +240,8 @@ class AnalyticsWorker:
         self.redis_conn = redis.Redis.from_url(
             self.redis_url,
             decode_responses=True,
-            socket_connect_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
-            socket_timeout=max(settings.REDIS_SOCKET_TIMEOUT_SECONDS, 5.0),
+            socket_connect_timeout=settings.effective_redis_socket_timeout_seconds,
+            socket_timeout=max(settings.effective_redis_socket_timeout_seconds, 5.0),
         )
         self.db_conn: Optional[psycopg.Connection] = None
 
@@ -324,6 +341,12 @@ class AnalyticsWorker:
                 conn.rollback()
             except Exception:
                 pass
+            if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)) or conn.closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self.db_conn = None
             logger.error("Transient PostgreSQL worker failure: %s", type(exc).__name__)
             for msg_id, fields, _parsed in valid_items:
                 attempts = self._retry_counts.get(msg_id, 0) + 1
@@ -363,7 +386,7 @@ class AnalyticsWorker:
                 consumername=self.consumer_name,
                 streams={self.stream_name: ">"},
                 count=self.batch_size,
-                block=block_ms,
+                block=block_ms if block_ms and block_ms > 0 else None,
             )
             for _stream_key, stream_entries in resp or []:
                 total_processed += self._process_messages(stream_entries)
@@ -397,6 +420,13 @@ class AnalyticsWorker:
                 )
             return deleted
         except Exception as exc:
+            if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+                try:
+                    if self.db_conn is not None:
+                        self.db_conn.close()
+                except Exception:
+                    pass
+                self.db_conn = None
             logger.warning("Retention pruning error: %s", type(exc).__name__)
             return 0
 
@@ -502,11 +532,64 @@ class AnalyticsWorker:
                 burst_rounds += 1
 
             self.maybe_prune_retention()
-            self.refresh_backlog_metrics()
+            if self.backlog_metrics_enabled:
+                self.refresh_backlog_metrics()
             _touch_heartbeat()
             WORKER_LAST_HEARTBEAT_TS.set(time.time())
 
         logger.info("Analytics worker %s shutting down cleanly.", self.consumer_name)
+        self.close()
+
+    def request_stop(self) -> None:
+        """Signal loop exit and wake any waiting embedded consumer immediately."""
+        self.stop_requested = True
+        notify_analytics_consumer()
+
+    def run_embedded_loop(self) -> None:
+        """
+        Event-driven analytics consumer designed for quota-limited cloud hosting:
+        drains pending PEL entries once at boot, wakes immediately on click ingestion,
+        and sleeps up to idle_poll_seconds without issuing idle Redis polls.
+        """
+        logger.info(
+            "Embedded analytics consumer %s starting (idle_poll=%.1fs)...",
+            self.consumer_name,
+            self.idle_poll_seconds,
+        )
+        WORKER_UP.set(1)
+        while not self.stop_requested:
+            try:
+                self.ensure_group()
+                break
+            except Exception as exc:
+                logger.warning("Waiting for embedded analytics Redis init: %s", type(exc).__name__)
+                wait_for_analytics_event(2.0)
+
+        reclaim_interval_s = max(self.idle_poll_seconds, self.claim_idle_ms / 1000.0)
+        first_cycle = True
+        while not self.stop_requested:
+            clear_analytics_wakeup()
+            now_mono = time.monotonic()
+            should_reclaim = first_cycle or (now_mono - self._last_reclaim_ts) >= reclaim_interval_s
+            first_cycle = False
+            if should_reclaim:
+                self._last_reclaim_ts = now_mono
+
+            processed = self.process_once(block_ms=0, reclaim_pending=should_reclaim)
+            burst_rounds = 0
+            while processed >= self.batch_size and burst_rounds < 10 and not self.stop_requested:
+                processed = self.process_once(block_ms=0, reclaim_pending=False)
+                burst_rounds += 1
+
+            self.maybe_prune_retention()
+            if self.backlog_metrics_enabled:
+                self.refresh_backlog_metrics()
+            WORKER_LAST_HEARTBEAT_TS.set(time.time())
+
+            if not self.stop_requested:
+                wait_for_analytics_event(self.idle_poll_seconds)
+
+        logger.info("Embedded analytics consumer %s shutting down cleanly.", self.consumer_name)
         self.close()
 
 

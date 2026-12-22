@@ -171,6 +171,123 @@ def _record_migration(
 _ROLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
+def _reconcile_role(
+    cursor: psycopg.Cursor,
+    role_name: str,
+    role_password: str,
+    *,
+    inherit: bool,
+) -> None:
+    """
+    Create or reconcile a least-privilege LOGIN role safely under both true SUPERUSER
+    and managed non-superuser CREATEROLE admins (e.g., Neon `neondb_owner`).
+
+    PostgreSQL rejects ALTER ROLE ... NOSUPERUSER/NOREPLICATION/NOBYPASSRLS when the
+    calling role lacks SUPERUSER, even if the target role already has those flags false.
+    Only emit privileged attribute changes when actually needed, and fail closed if an
+    existing role holds disallowed privileges that the caller cannot revoke.
+    """
+    role_ident = sql.Identifier(role_name)
+    cursor.execute(
+        """
+        SELECT rolsuper, rolreplication, rolbypassrls
+        FROM pg_roles
+        WHERE rolname = current_user;
+        """
+    )
+    caller_row = cursor.fetchone()
+    caller_super = bool(caller_row[0]) if caller_row else False
+    caller_repl = bool(caller_row[1]) if caller_row else False
+    caller_bypass = bool(caller_row[2]) if caller_row else False
+
+    cursor.execute(
+        """
+        SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolinherit, rolreplication, rolbypassrls
+        FROM pg_roles
+        WHERE rolname = %s;
+        """,
+        (role_name,),
+    )
+    existing = cursor.fetchone()
+
+    if existing is None:
+        attrs = ["LOGIN", "NOCREATEDB", "NOCREATEROLE", "INHERIT" if inherit else "NOINHERIT"]
+        if caller_super:
+            attrs.extend(["NOSUPERUSER", "NOREPLICATION", "NOBYPASSRLS"])
+        else:
+            if caller_repl:
+                attrs.append("NOREPLICATION")
+            if caller_bypass:
+                attrs.append("NOBYPASSRLS")
+        stmt = sql.SQL("CREATE ROLE {} WITH " + " ".join(attrs) + " PASSWORD {};").format(
+            role_ident, sql.Literal(role_password)
+        )
+        cursor.execute(stmt)
+    else:
+        (
+            rolsuper,
+            rolcreatedb,
+            rolcreaterole,
+            rolcanlogin,
+            rolinherit,
+            rolreplication,
+            rolbypassrls,
+        ) = (bool(v) for v in existing)
+
+        alter_clauses: list[str] = []
+        if not rolcanlogin:
+            alter_clauses.append("LOGIN")
+        if rolinherit != inherit:
+            alter_clauses.append("INHERIT" if inherit else "NOINHERIT")
+        if rolcreatedb:
+            alter_clauses.append("NOCREATEDB")
+        if rolcreaterole:
+            alter_clauses.append("NOCREATEROLE")
+
+        if rolsuper:
+            if not caller_super:
+                raise MigrationError(
+                    f"Existing role '{role_name}' has SUPERUSER privilege which current_user cannot revoke."
+                )
+            alter_clauses.append("NOSUPERUSER")
+        if rolreplication:
+            if not (caller_super or caller_repl):
+                raise MigrationError(
+                    f"Existing role '{role_name}' has REPLICATION privilege which current_user cannot revoke."
+                )
+            alter_clauses.append("NOREPLICATION")
+        if rolbypassrls:
+            if not (caller_super or caller_bypass):
+                raise MigrationError(
+                    f"Existing role '{role_name}' has BYPASSRLS privilege which current_user cannot revoke."
+                )
+            alter_clauses.append("NOBYPASSRLS")
+
+        alter_clauses.append("PASSWORD {}")
+        stmt = sql.SQL("ALTER ROLE {} WITH " + " ".join(alter_clauses) + ";").format(
+            role_ident, sql.Literal(role_password)
+        )
+        cursor.execute(stmt)
+
+    # Verify least-privilege posture after create/alter
+    cursor.execute(
+        """
+        SELECT rolsuper, rolcreatedb, rolcreaterole, rolcanlogin, rolinherit, rolreplication, rolbypassrls
+        FROM pg_roles
+        WHERE rolname = %s;
+        """,
+        (role_name,),
+    )
+    verified = cursor.fetchone()
+    if verified is None:
+        raise MigrationError(f"Role '{role_name}' was not found after provisioning.")
+    v_super, v_createdb, v_createrole, v_login, v_inherit, v_repl, v_bypass = (bool(v) for v in verified)
+    if v_super or v_createdb or v_createrole or v_repl or v_bypass or not v_login or v_inherit != inherit:
+        raise MigrationError(
+            f"Role '{role_name}' failed least-privilege verification after provisioning."
+        )
+
+
 def ensure_runtime_role_privileges(
     conn: psycopg.Connection,
     role_name: str,
@@ -193,22 +310,7 @@ def ensure_runtime_role_privileges(
 
     with conn.transaction():
         with conn.cursor() as cursor:
-            cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
-            exists = cursor.fetchone() is not None
-            if not exists:
-                cursor.execute(
-                    sql.SQL(
-                        "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
-                    ).format(role_ident, sql.Literal(role_password))
-                )
-            else:
-                cursor.execute(
-                    sql.SQL(
-                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
-                    ).format(role_ident, sql.Literal(role_password))
-                )
+            _reconcile_role(cursor, role_name, role_password, inherit=False)
 
             cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_ident, role_ident))
             cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {};").format(role_ident))
@@ -310,22 +412,7 @@ def ensure_worker_role_privileges(
 
     with conn.transaction():
         with conn.cursor() as cursor:
-            cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
-            exists = cursor.fetchone() is not None
-            if not exists:
-                cursor.execute(
-                    sql.SQL(
-                        "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
-                    ).format(role_ident, sql.Literal(role_password))
-                )
-            else:
-                cursor.execute(
-                    sql.SQL(
-                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
-                    ).format(role_ident, sql.Literal(role_password))
-                )
+            _reconcile_role(cursor, role_name, role_password, inherit=False)
 
             cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_ident, role_ident))
             cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {};").format(role_ident))
@@ -367,21 +454,7 @@ def ensure_monitor_role_privileges(
 
     with conn.transaction():
         with conn.cursor() as cursor:
-            cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
-            if cursor.fetchone() is None:
-                cursor.execute(
-                    sql.SQL(
-                        "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "INHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
-                    ).format(role_ident, sql.Literal(role_password))
-                )
-            else:
-                cursor.execute(
-                    sql.SQL(
-                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "INHERIT NOREPLICATION NOBYPASSRLS PASSWORD {};"
-                    ).format(role_ident, sql.Literal(role_password))
-                )
+            _reconcile_role(cursor, role_name, role_password, inherit=True)
 
             cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(db_ident, role_ident))
             cursor.execute(sql.SQL("GRANT pg_monitor TO {};").format(role_ident))
@@ -398,7 +471,7 @@ def run_migrations(
     Apply all pending SQL migrations in version order under a PostgreSQL advisory lock.
     Returns the list of versions newly applied or adopted during this run.
     """
-    dsn = conninfo or settings.database_conninfo
+    dsn = conninfo or settings.migration_conninfo
     migrations = discover_migrations(migrations_dir)
     if not migrations:
         raise MigrationError("No SQL migration files found.")
@@ -494,7 +567,7 @@ def get_migration_status(
     migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
 ) -> dict:
     """Return applied, pending, and drift status for CLI inspection and diagnostics."""
-    dsn = conninfo or settings.database_conninfo
+    dsn = conninfo or settings.migration_conninfo
     migrations = discover_migrations(migrations_dir)
 
     with psycopg.connect(dsn, connect_timeout=settings.DB_CONNECT_TIMEOUT_SECONDS) as conn:
