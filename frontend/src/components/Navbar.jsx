@@ -6,7 +6,6 @@ import {
   FolderKanban,
   LayoutDashboard,
   Link2,
-  LogIn,
   LogOut,
   Menu,
   Monitor,
@@ -14,7 +13,6 @@ import {
   Settings,
   Shield,
   Sun,
-  UserPlus,
   X,
 } from "lucide-react";
 import { useAuth } from "../context/authState";
@@ -98,7 +96,7 @@ export default function Navbar({
           <div className="nav-links">
             <a
               href="/"
-              className={`nav-link ${currentPath === "/" ? "active" : ""}`}
+              className={`nav-link guest-nav-shorten-link ${currentPath === "/" ? "active" : ""}`}
               onClick={(e) => handleLinkClick(e, "/")}
             >
               Shorten
@@ -109,7 +107,6 @@ export default function Navbar({
               className={`nav-link ${currentPath === "/login" ? "active" : ""}`}
               onClick={(e) => handleLinkClick(e, "/login")}
             >
-              <LogIn size={14} aria-hidden="true" />
               <span>Log in</span>
             </a>
             <a
@@ -119,7 +116,6 @@ export default function Navbar({
               }`}
               onClick={(e) => handleLinkClick(e, "/register")}
             >
-              <UserPlus size={14} aria-hidden="true" />
               <span>Register</span>
             </a>
           </div>
@@ -204,11 +200,11 @@ export default function Navbar({
           <a
             href="/"
             aria-label="Shortener Home"
-            className="nav-brand"
+            className="nav-brand sidebar-brand-link"
             onClick={(e) => handleLinkClick(e, "/")}
           >
             <span className="brand-mark" aria-hidden="true">
-              <Link2 size={16} />
+              <Link2 size={14} />
             </span>
             <span className={sidebarCollapsed ? "sr-only" : ""}>Shortener</span>
           </a>

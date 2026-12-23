@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Check } from "lucide-react";
+import { Check, Link2 } from "lucide-react";
 import { useAuth } from "../context/authState";
 import {
   MAX_PASSWORD_LENGTH,
@@ -52,9 +52,14 @@ export function LoginPage({ onNavigate }) {
   return (
     <section className="auth-shell" aria-labelledby="login-heading">
       <Card className="auth-card">
+        <div className="auth-brand-row" aria-hidden="true">
+          <span className="brand-mark">
+            <Link2 size={14} />
+          </span>
+        </div>
         <div className="auth-header">
           <h1 id="login-heading">Sign In</h1>
-          <p>Access your private links, analytics dashboard, and active sessions.</p>
+          <p>Access your links, analytics, and active sessions.</p>
         </div>
 
         {authMode === "local_dev" && (
@@ -201,9 +206,14 @@ export function RegisterPage({ onNavigate }) {
   return (
     <section className="auth-shell" aria-labelledby="register-heading">
       <Card className="auth-card">
+        <div className="auth-brand-row" aria-hidden="true">
+          <span className="brand-mark">
+            <Link2 size={14} />
+          </span>
+        </div>
         <div className="auth-header">
           <h1 id="register-heading">Create Account</h1>
-          <p>Organize links, edit destinations, and track privacy-safe analytics.</p>
+          <p>Manage owned links and view privacy-safe click analytics.</p>
         </div>
 
         {authMode === "local_dev" && (

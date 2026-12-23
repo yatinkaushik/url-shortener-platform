@@ -110,7 +110,7 @@ export default function ShortenForm({ loading, showTitle = false, onShorten }) {
           <input
             id="custom-alias"
             type="text"
-            className={`ui-input ${aliasInlineHint ? "ui-input-error" : ""}`}
+            className={`ui-input mono ${aliasInlineHint ? "ui-input-error" : ""}`}
             placeholder="e.g. my-link-2026"
             maxLength={ALIAS_MAX_LENGTH}
             value={customAlias}

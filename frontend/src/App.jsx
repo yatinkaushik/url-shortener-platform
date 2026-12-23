@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { BarChart3, Lock, QrCode, ShieldCheck, Sparkles } from "lucide-react";
+import { BarChart3, QrCode, ShieldCheck } from "lucide-react";
 import { ApiError, createShortUrl } from "./api/urlShortenerApi";
 import HistoryList from "./components/HistoryList";
 import { LoginPage, RegisterPage } from "./components/AuthPages";
@@ -153,107 +153,76 @@ function AppShell() {
     content = (
       <div className="landing-layout">
         <div className="landing-hero">
-          <div className="landing-kicker">
-            <Sparkles size={13} aria-hidden="true" />
-            <span>Self-hosted · PostgreSQL &amp; Redis</span>
-          </div>
           <h1>URL Shortener</h1>
           <p className="landing-subtitle">
-            Create fast, reliable short links with optional custom aliases, configurable expiration,
-            client-side QR codes, and privacy-conscious click telemetry.
+            Short links with custom aliases, expiration controls, client-side QR codes, and
+            privacy-safe click analytics.
           </p>
         </div>
 
-        <div className="landing-main-grid">
-          <Card className="landing-shortener-card">
-            <Alert variant="info">
-              {authenticated ? (
-                <>
-                  Signed in as <strong>{user?.email}</strong> — new links are saved privately to
-                  your{" "}
-                  <a
-                    href="/dashboard"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      navigate("/dashboard");
-                    }}
-                  >
-                    Dashboard
-                  </a>{" "}
-                  (separate from browser-local guest history).
-                </>
-              ) : (
-                <>
-                  Guest mode: links created before logging in stay in browser-local history only and
-                  are not automatically imported into an account.
-                </>
-              )}
+        <Card className="landing-shortener-card">
+          <ShortenForm loading={loading} showTitle={authenticated} onShorten={handleShorten} />
+
+          {error && (
+            <Alert variant="error" className="mt-4">
+              {error}
             </Alert>
+          )}
 
-            <ShortenForm loading={loading} showTitle={authenticated} onShorten={handleShorten} />
+          <ResultCard
+            key={result?.short_url || "none"}
+            result={result}
+            onStatusError={setError}
+            onNotify={notify}
+          />
 
-            {error && (
-              <Alert variant="error" className="mt-4">
-                {error}
-              </Alert>
+          <p className="landing-mode-note">
+            {authenticated ? (
+              <>
+                Signed in as <strong>{user?.email}</strong> — new links are saved privately to your{" "}
+                <a
+                  href="/dashboard"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigate("/dashboard");
+                  }}
+                >
+                  Dashboard
+                </a>{" "}
+                (separate from browser-local guest history).
+              </>
+            ) : (
+              <>
+                Guest mode: links created before logging in stay in browser-local history only and
+                are not automatically imported into an account.
+              </>
             )}
+          </p>
+        </Card>
 
-            <ResultCard
-              key={result?.short_url || "none"}
-              result={result}
-              onStatusError={setError}
-              onNotify={notify}
-            />
-          </Card>
-
-          <aside className="landing-aside" aria-label="Platform capabilities">
-            <Card subtle>
-              <h2 className="section-title mb-3">Built-in Capabilities</h2>
-              <ul className="capabilities-list">
-                <li>
-                  <ShieldCheck size={16} aria-hidden="true" />
-                  <div>
-                    <strong>Validated Destinations</strong>
-                    <p className="ui-hint">
-                      Rejects embedded credentials, localhost, private IP literals, and reserved
-                      routes.
-                    </p>
-                  </div>
-                </li>
-                <li>
-                  <QrCode size={16} aria-hidden="true" />
-                  <div>
-                    <strong>Local QR Generation</strong>
-                    <p className="ui-hint">
-                      PNG &amp; sanitized SVG QR codes generated directly in your browser without
-                      third-party APIs.
-                    </p>
-                  </div>
-                </li>
-                <li>
-                  <BarChart3 size={16} aria-hidden="true" />
-                  <div>
-                    <strong>Privacy-First Analytics</strong>
-                    <p className="ui-hint">
-                      Account links record daily UTC-rotated pseudonymous counts without storing
-                      raw visitor IPs.
-                    </p>
-                  </div>
-                </li>
-                <li>
-                  <Lock size={16} aria-hidden="true" />
-                  <div>
-                    <strong>No Account Required</strong>
-                    <p className="ui-hint">
-                      Shorten immediately as a guest, or register for link editing, lifecycle
-                      toggles, and exports.
-                    </p>
-                  </div>
-                </li>
-              </ul>
-            </Card>
-          </aside>
-        </div>
+        <section className="landing-spec-row" aria-label="Platform capabilities">
+          <div className="landing-spec-item">
+            <ShieldCheck size={16} className="landing-spec-icon" aria-hidden="true" />
+            <div>
+              <strong>Validated destinations</strong>
+              <span>Blocks embedded credentials, loopback, private IPs, and reserved routes.</span>
+            </div>
+          </div>
+          <div className="landing-spec-item">
+            <QrCode size={16} className="landing-spec-icon" aria-hidden="true" />
+            <div>
+              <strong>Local QR codes</strong>
+              <span>PNG and sanitized SVG generated directly in the browser without external APIs.</span>
+            </div>
+          </div>
+          <div className="landing-spec-item">
+            <BarChart3 size={16} className="landing-spec-icon" aria-hidden="true" />
+            <div>
+              <strong>Privacy-safe analytics</strong>
+              <span>Account links track daily UTC-rotated counts without storing raw visitor IPs.</span>
+            </div>
+          </div>
+        </section>
 
         <HistoryList
           history={history}
@@ -297,6 +266,43 @@ function AppShell() {
       >
         <Suspense fallback={<PageFallback />}>{content}</Suspense>
       </main>
+
+      {!authenticated && (
+        <footer className="site-footer">
+          <div className="site-footer-inner">
+            <span>Shortener · MIT License</span>
+            <nav className="footer-links" aria-label="Footer navigation">
+              <a
+                href="/"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate("/");
+                }}
+              >
+                Home
+              </a>
+              <a
+                href="/login"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate("/login");
+                }}
+              >
+                Sign in
+              </a>
+              <a
+                href="/register"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate("/register");
+                }}
+              >
+                Create account
+              </a>
+            </nav>
+          </div>
+        </footer>
+      )}
 
       <ToastRegion toasts={toasts} onDismiss={dismissToast} />
     </div>

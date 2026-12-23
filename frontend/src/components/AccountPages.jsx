@@ -252,14 +252,20 @@ export function AccountPage({ onNavigate, onNotify }) {
           </form>
         </Card>
 
-        <Card>
-          <h2 className="section-title">
-            <Monitor size={17} aria-hidden="true" />
-            <span>Active Sessions ({sessions.length})</span>
-          </h2>
-          {sessionError && <Alert variant="error">{sessionError}</Alert>}
+        <Card className="breakdown-card">
+          <div className="breakdown-card-header">
+            <h2 className="section-title">
+              <Monitor size={15} className="text-muted-icon" aria-hidden="true" />
+              <span>Active Sessions ({sessions.length})</span>
+            </h2>
+          </div>
+          {sessionError && (
+            <div className="breakdown-card-body">
+              <Alert variant="error">{sessionError}</Alert>
+            </div>
+          )}
           {sessionsLoading ? (
-            <div className="page-loading-stack">
+            <div className="page-loading-stack breakdown-card-body">
               <Skeleton variant="row" />
               <Skeleton variant="row" />
             </div>
@@ -270,12 +276,12 @@ export function AccountPage({ onNavigate, onNotify }) {
               description="Refresh the page or sign in again to inspect current session details."
             />
           ) : (
-            <ul className="history-list">
+            <ul className="breakdown-list">
               {sessions.map((sess) => (
-                <li key={sess.id} className="history-item">
+                <li key={sess.id} className="breakdown-item">
                   <div className="history-item-top">
                     <span className="session-id">
-                      Session {sess.id.slice(0, 8)}…{" "}
+                      {sess.id.slice(0, 8)}…{" "}
                       {sess.is_current && <Badge tone="active">Current</Badge>}
                     </span>
                     <Button
@@ -284,13 +290,13 @@ export function AccountPage({ onNavigate, onNotify }) {
                       disabled={revokingId === sess.id}
                       onClick={() => setConfirmRevokeSess(sess)}
                     >
-                      <Trash2 size={14} aria-hidden="true" />
+                      <Trash2 size={13} aria-hidden="true" />
                       <span>{revokingId === sess.id ? "Revoking..." : "Revoke"}</span>
                     </Button>
                   </div>
-                  <div className="history-dest">
-                    {sess.user_agent || "Browser session"} · Last seen:{" "}
-                    {formatExpirationDateTime(sess.last_seen_at)} · Expires:{" "}
+                  <div className="ui-hint">
+                    {sess.user_agent || "Browser session"} · Last seen{" "}
+                    {formatExpirationDateTime(sess.last_seen_at)} · Exp{" "}
                     {formatExpirationDateTime(sess.idle_expires_at)}
                   </div>
                 </li>

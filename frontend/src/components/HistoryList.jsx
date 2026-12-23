@@ -6,17 +6,27 @@ import {
   triggerTextDownload,
 } from "../utils/exportHistory";
 import { formatExpirationDateTime, isLinkExpired } from "../utils/validation";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import QRPreview from "./QRPreview";
 import {
   Alert,
   Badge,
   Button,
   ConfirmationDialog,
+  DataTable,
   Dialog,
   EmptyState,
   SearchInput,
   Switch,
 } from "./ui";
+
+const HISTORY_COLUMNS = [
+  { key: "link", label: "Short Link" },
+  { key: "dest", label: "Destination" },
+  { key: "status", label: "Status" },
+  { key: "dates", label: "Created / Expires" },
+  { key: "actions", label: "Actions", srOnly: true },
+];
 
 export default function HistoryList({
   history,
@@ -28,6 +38,7 @@ export default function HistoryList({
   onStatusError,
   onNotify,
 }) {
+  const isMobile = useMediaQuery("(max-width: 767px)");
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [qrEntry, setQrEntry] = useState(null);
   const [searchTerm, setSearchTerm] = useState("");
@@ -172,7 +183,7 @@ export default function HistoryList({
               title="No matching local links"
               description="Try adjusting your filter query."
             />
-          ) : (
+          ) : isMobile ? (
             <ul className="history-list">
               {filteredHistory.map((entry) => {
                 const expired = isLinkExpired(entry.expires_at);
@@ -188,60 +199,6 @@ export default function HistoryList({
                       >
                         {entry.short_url}
                       </a>
-                      <div className="history-item-actions">
-                        <Button
-                          size="sm"
-                          copied={isCopied}
-                          className={`action-btn ${isCopied ? "copied" : ""}`}
-                          onClick={() => handleCopy(entry)}
-                          aria-label={`Copy ${entry.short_code}`}
-                        >
-                          {isCopied ? (
-                            <Check size={13} aria-hidden="true" />
-                          ) : (
-                            <Copy size={13} aria-hidden="true" />
-                          )}
-                          <span>{isCopied ? "Copied" : "Copy"}</span>
-                        </Button>
-                        <a
-                          href={entry.short_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="ui-btn ui-btn-sm action-btn"
-                          aria-label={`Open ${entry.short_code}`}
-                        >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          <span>Open</span>
-                        </a>
-                        <Button
-                          size="sm"
-                          onClick={() => setQrEntry(entry)}
-                          aria-label={`QR for ${entry.short_code}`}
-                        >
-                          <QrCode size={13} aria-hidden="true" />
-                          <span>QR</span>
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          onClick={() => onRemoveEntry(entry.short_code)}
-                          aria-label={`Remove ${entry.short_code} from local history`}
-                        >
-                          <Trash2 size={13} aria-hidden="true" />
-                          <span>Remove</span>
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="history-dest">{entry.original_url}</div>
-
-                    <div className="history-meta">
-                      <span>
-                        Created: {formatExpirationDateTime(entry.created_at)}
-                        {entry.expires_at
-                          ? ` · Expires: ${formatExpirationDateTime(entry.expires_at)}`
-                          : ""}
-                      </span>
                       {entry.expires_at ? (
                         <Badge tone={expired ? "danger" : "warning"}>
                           {expired ? "Expired" : "Expiring"}
@@ -250,10 +207,146 @@ export default function HistoryList({
                         <Badge tone="active">Permanent</Badge>
                       )}
                     </div>
+
+                    <div className="history-dest">{entry.original_url}</div>
+
+                    <div className="history-meta">
+                      <span>
+                        {formatExpirationDateTime(entry.created_at)}
+                        {entry.expires_at ? ` · Exp ${formatExpirationDateTime(entry.expires_at)}` : ""}
+                      </span>
+                      <div className="history-item-actions">
+                        <Button
+                          size="sm"
+                          copied={isCopied}
+                          className={`action-btn ${isCopied ? "copied" : ""}`}
+                          onClick={() => handleCopy(entry)}
+                          aria-label={`Copy ${entry.short_code}`}
+                        >
+                          {isCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                          <span>{isCopied ? "Copied" : "Copy"}</span>
+                        </Button>
+                        <a
+                          href={entry.short_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ui-icon-btn"
+                          title={`Open ${entry.short_code}`}
+                          aria-label={`Open ${entry.short_code}`}
+                        >
+                          <ExternalLink size={13} aria-hidden="true" />
+                        </a>
+                        <button
+                          type="button"
+                          className="ui-icon-btn"
+                          title={`QR for ${entry.short_code}`}
+                          aria-label={`QR for ${entry.short_code}`}
+                          onClick={() => setQrEntry(entry)}
+                        >
+                          <QrCode size={13} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-icon-btn ui-icon-btn-danger"
+                          title={`Remove ${entry.short_code}`}
+                          aria-label={`Remove ${entry.short_code} from local history`}
+                          onClick={() => onRemoveEntry(entry.short_code)}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
                   </li>
                 );
               })}
             </ul>
+          ) : (
+            <DataTable
+              ariaLabel="Local link history"
+              caption="Recent guest links saved in this browser"
+              columns={HISTORY_COLUMNS}
+            >
+              {filteredHistory.map((entry) => {
+                const expired = isLinkExpired(entry.expires_at);
+                const isCopied = copiedCode === entry.short_code;
+                return (
+                  <tr key={entry.short_code}>
+                    <td>
+                      <a
+                        href={entry.short_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="table-short-url table-short-url-wrap"
+                        title={entry.short_url}
+                      >
+                        {entry.short_url}
+                      </a>
+                    </td>
+                    <td>
+                      <span className="table-dest" title={entry.original_url}>
+                        {entry.original_url}
+                      </span>
+                    </td>
+                    <td>
+                      {entry.expires_at ? (
+                        <Badge tone={expired ? "danger" : "warning"}>
+                          {expired ? "Expired" : "Expiring"}
+                        </Badge>
+                      ) : (
+                        <Badge tone="active">Permanent</Badge>
+                      )}
+                    </td>
+                    <td>
+                      <div className="table-date">{formatExpirationDateTime(entry.created_at)}</div>
+                      {entry.expires_at && (
+                        <div className="table-date">Exp {formatExpirationDateTime(entry.expires_at)}</div>
+                      )}
+                    </td>
+                    <td>
+                      <div className="table-actions">
+                        <button
+                          type="button"
+                          className={`ui-icon-btn action-btn ${isCopied ? "ui-btn-copied copied" : ""}`}
+                          title={isCopied ? "Copied" : `Copy ${entry.short_code}`}
+                          aria-label={`Copy ${entry.short_code}`}
+                          onClick={() => handleCopy(entry)}
+                        >
+                          {isCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                        </button>
+                        <a
+                          href={entry.short_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ui-icon-btn action-btn"
+                          title={`Open ${entry.short_code}`}
+                          aria-label={`Open ${entry.short_code}`}
+                        >
+                          <ExternalLink size={13} aria-hidden="true" />
+                        </a>
+                        <button
+                          type="button"
+                          className="ui-icon-btn"
+                          title={`QR for ${entry.short_code}`}
+                          aria-label={`QR for ${entry.short_code}`}
+                          onClick={() => setQrEntry(entry)}
+                        >
+                          <QrCode size={13} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-icon-btn ui-icon-btn-danger"
+                          title={`Remove ${entry.short_code}`}
+                          aria-label={`Remove ${entry.short_code} from local history`}
+                          onClick={() => onRemoveEntry(entry.short_code)}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </DataTable>
           )}
         </>
       )}

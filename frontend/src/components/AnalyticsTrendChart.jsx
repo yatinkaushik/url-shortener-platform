@@ -24,7 +24,7 @@ export default function AnalyticsTrendChart({
     const mid = Math.ceil(maxVal / 2);
     const total = timeseries.reduce((acc, pt) => acc + pt.clicks, 0);
     const slot = plotW / Math.max(1, timeseries.length);
-    const bar = Math.max(4, Math.min(34, slot * 0.68));
+    const bar = Math.max(4, Math.min(26, slot * 0.56));
     return {
       maxClicks: maxVal,
       totalInSeries: total,
@@ -103,7 +103,7 @@ export default function AnalyticsTrendChart({
               y={Number(y.toFixed(2))}
               width={Number(barW.toFixed(2))}
               height={Number(heightPx.toFixed(2))}
-              rx={3}
+              rx={2}
               className={[
                 isZero ? "chart-bar-zero" : "chart-bar-fill",
                 isSelected ? "chart-bar-active" : "",

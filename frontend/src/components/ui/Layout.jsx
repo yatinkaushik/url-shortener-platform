@@ -23,14 +23,16 @@ export function StatCard({ label, value, hint, valueTestId, tone = "default", ic
       ? "stat-expired"
       : "";
 
+  const displayValue = typeof value === "number" ? value.toLocaleString() : value;
+
   return (
     <div className="ui-stat-card">
       <div className="ui-stat-top">
         <span className="ui-stat-label">{label}</span>
-        {Icon && <Icon size={15} className="text-muted-icon" aria-hidden="true" />}
+        {Icon && <Icon size={13} className="text-muted-icon" aria-hidden="true" />}
       </div>
       <strong className={["ui-stat-value", valueClass].filter(Boolean).join(" ")} data-testid={valueTestId}>
-        {value}
+        {displayValue}
       </strong>
       {hint && <span className="ui-stat-hint">{hint}</span>}
     </div>
@@ -42,7 +44,7 @@ export function PageHeader({ id, icon: Icon, title, description, actions }) {
     <div className="ui-page-header">
       <div className="ui-page-header-copy">
         <h1 id={id}>
-          {Icon && <Icon size={22} aria-hidden="true" />}
+          {Icon && <Icon size={18} className="text-muted-icon" aria-hidden="true" />}
           <span>{title}</span>
         </h1>
         {description && <p>{description}</p>}
@@ -113,8 +115,8 @@ export function DataTable({ caption, columns, children, ariaLabel }) {
         <thead>
           <tr>
             {columns.map((col) => (
-              <th key={col.key} scope="col">
-                {col.label}
+              <th key={col.key} scope="col" className={col.className || undefined}>
+                {col.srOnly ? <span className="sr-only">{col.label}</span> : col.label}
               </th>
             ))}
           </tr>
