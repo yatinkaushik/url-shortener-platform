@@ -144,24 +144,30 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     mockApi({ authenticated: false });
 
     const { container } = render(<App />);
-    const themeSelect = await screen.findByLabelText(/Color theme/i);
-    expect(themeSelect).toHaveValue("system");
+    const themeGroup = await screen.findByRole("radiogroup", { name: /Color theme/i });
+    const systemRadio = within(themeGroup).getByRole("radio", { name: /System theme/i });
+    const lightRadio = within(themeGroup).getByRole("radio", { name: /Light theme/i });
+    const darkRadio = within(themeGroup).getByRole("radio", { name: /Dark theme/i });
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
 
-    await user.selectOptions(themeSelect, "dark");
+    await user.click(darkRadio);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
     expect(container.querySelectorAll("[style]").length).toBe(0);
     await runAxeNoViolations(container);
 
-    await user.selectOptions(themeSelect, "light");
+    await user.click(lightRadio);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
     expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+    expect(lightRadio).toHaveAttribute("aria-checked", "true");
     await runAxeNoViolations(container);
 
-    await user.selectOptions(themeSelect, "system");
+    await user.click(systemRadio);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("system");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
   });
 
   it("toggles password visibility, keyboard-escapes QR dialog, and checks auth views with axe", async () => {

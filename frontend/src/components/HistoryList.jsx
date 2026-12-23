@@ -116,9 +116,8 @@ export default function HistoryList({
       </div>
 
       <p className="privacy-notice">
-        Links created here are saved only in this browser&apos;s localStorage (not encrypted and
-        visible to others using this browser profile). Removing local history does not delete the
-        shortened link from the server.
+        Saved only in this browser (unencrypted). Removing an entry here does not delete the link
+        from the server.
       </p>
 
       {!historyEnabled && (
@@ -354,11 +353,11 @@ export default function HistoryList({
       {history.length === 0 && (
         <EmptyState
           icon={History}
-          title="No recent links saved in this browser"
+          title="No recent links yet"
           description={
             historyEnabled
-              ? "Shortened guest links appear here automatically and stay strictly local to this browser profile."
-              : "Local history capture is disabled."
+              ? "Shortened guest links will appear here and stay strictly inside this browser."
+              : "Local history capture is paused."
           }
         />
       )}

@@ -511,7 +511,12 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
       {showCreateForm && (
         <Card className="mb-4">
           <h2 className="section-title mb-4">Create Account Link</h2>
-          <ShortenForm loading={creating} showTitle={true} onShorten={handleCreateOwned} />
+          <ShortenForm
+            loading={creating}
+            showTitle={true}
+            defaultOptionsOpen={true}
+            onShorten={handleCreateOwned}
+          />
         </Card>
       )}
 

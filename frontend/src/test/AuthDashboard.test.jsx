@@ -351,7 +351,7 @@ describe("Authentication and Personal Link Dashboard", () => {
     expect(await screen.findByRole("heading", { name: /My Links Dashboard/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Log out/i }));
-    expect(await screen.findByRole("heading", { name: /URL Shortener/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /Shorten\. Share\. Track\./i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Log in/i })).toBeInTheDocument();
   });
 });

@@ -152,74 +152,75 @@ function AppShell() {
   } else {
     content = (
       <div className="landing-layout">
-        <div className="landing-hero">
-          <h1>URL Shortener</h1>
-          <p className="landing-subtitle">
-            Short links with custom aliases, expiration controls, client-side QR codes, and
-            privacy-safe click analytics.
-          </p>
+        <div className="landing-hero-block">
+          <div className="landing-hero">
+            <h1>Shorten. Share. Track.</h1>
+            <p className="landing-subtitle">
+              Create clean short links, share scannable QR codes, and see how they perform.
+            </p>
+          </div>
+
+          <Card className="landing-shortener-card">
+            <ShortenForm loading={loading} showTitle={authenticated} onShorten={handleShorten} />
+
+            {error && (
+              <Alert variant="error" className="mt-3">
+                {error}
+              </Alert>
+            )}
+
+            <ResultCard
+              key={result?.short_url || "none"}
+              result={result}
+              onStatusError={setError}
+              onNotify={notify}
+            />
+
+            <p className="landing-mode-note">
+              {authenticated ? (
+                <>
+                  Signed in as <strong>{user?.email}</strong>. New links are saved to your{" "}
+                  <a
+                    href="/dashboard"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      navigate("/dashboard");
+                    }}
+                  >
+                    Dashboard
+                  </a>
+                  .
+                </>
+              ) : (
+                <>
+                  Guest mode: links created before signing in are saved only in this browser and are
+                  not imported into an account.
+                </>
+              )}
+            </p>
+          </Card>
         </div>
 
-        <Card className="landing-shortener-card">
-          <ShortenForm loading={loading} showTitle={authenticated} onShorten={handleShorten} />
-
-          {error && (
-            <Alert variant="error" className="mt-4">
-              {error}
-            </Alert>
-          )}
-
-          <ResultCard
-            key={result?.short_url || "none"}
-            result={result}
-            onStatusError={setError}
-            onNotify={notify}
-          />
-
-          <p className="landing-mode-note">
-            {authenticated ? (
-              <>
-                Signed in as <strong>{user?.email}</strong> — new links are saved privately to your{" "}
-                <a
-                  href="/dashboard"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    navigate("/dashboard");
-                  }}
-                >
-                  Dashboard
-                </a>{" "}
-                (separate from browser-local guest history).
-              </>
-            ) : (
-              <>
-                Guest mode: links created before logging in stay in browser-local history only and
-                are not automatically imported into an account.
-              </>
-            )}
-          </p>
-        </Card>
-
-        <section className="landing-spec-row" aria-label="Platform capabilities">
+        <section className="landing-spec-row" aria-label="Key features">
           <div className="landing-spec-item">
             <ShieldCheck size={16} className="landing-spec-icon" aria-hidden="true" />
             <div>
-              <strong>Validated destinations</strong>
-              <span>Blocks embedded credentials, loopback, private IPs, and reserved routes.</span>
+              <strong>Safe destinations</strong>
+              <span>Checks block unsafe URLs and protect reserved paths automatically.</span>
             </div>
           </div>
           <div className="landing-spec-item">
             <QrCode size={16} className="landing-spec-icon" aria-hidden="true" />
             <div>
-              <strong>Local QR codes</strong>
-              <span>PNG and sanitized SVG generated directly in the browser without external APIs.</span>
+              <strong>Instant QR codes</strong>
+              <span>Download crisp PNG or SVG codes right from your browser.</span>
             </div>
           </div>
           <div className="landing-spec-item">
             <BarChart3 size={16} className="landing-spec-icon" aria-hidden="true" />
             <div>
-              <strong>Privacy-safe analytics</strong>
-              <span>Account links track daily UTC-rotated counts without storing raw visitor IPs.</span>
+              <strong>Private analytics</strong>
+              <span>Track clicks, referrers, and devices without storing visitor IPs.</span>
             </div>
           </div>
         </section>

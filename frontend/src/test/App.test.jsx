@@ -92,6 +92,10 @@ describe("URL Shortener Frontend", () => {
     render(<App />);
 
     await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/path");
+    const optionsToggle = screen.getByRole("button", { name: /Link options/i });
+    expect(optionsToggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(optionsToggle);
+    expect(optionsToggle).toHaveAttribute("aria-expanded", "true");
     const aliasInput = screen.getByLabelText(/Custom Alias/i);
 
     await user.type(aliasInput, "-bad");
@@ -115,6 +119,7 @@ describe("URL Shortener Frontend", () => {
 
     render(<App />);
     await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/a");
+    await user.click(screen.getByRole("button", { name: /Link options/i }));
     await user.type(screen.getByLabelText(/Custom Alias/i), "my-alias");
     await user.click(screen.getByRole("button", { name: /Shorten URL/i }));
 
@@ -140,6 +145,7 @@ describe("URL Shortener Frontend", () => {
 
     render(<App />);
     await user.type(screen.getByLabelText(/Destination URL/i), "https://example.com/exp");
+    await user.click(screen.getByRole("button", { name: /Link options/i }));
     await user.selectOptions(screen.getByLabelText(/Expiration Period/i), "custom");
 
     const customInput = screen.getByLabelText(/Custom Expiration/i);

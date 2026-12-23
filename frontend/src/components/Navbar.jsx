@@ -18,30 +18,74 @@ import {
 import { useAuth } from "../context/authState";
 import { useTheme } from "../context/themeState";
 
-export function ThemeSelect({ id = "theme-select", compact = false }) {
+export function BrandMark() {
+  return (
+    <span className="brand-mark" aria-hidden="true">
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 16 16"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <path
+          d="M6.5 9.5L9.5 6.5"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+        />
+        <path
+          d="M8.5 11L7.1 12.4a2.6 2.6 0 0 1-3.68-3.68L5 7.1"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+        />
+        <path
+          d="M7.5 5L8.9 3.6a2.6 2.6 0 0 1 3.68 3.68L11 8.9"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+        />
+      </svg>
+    </span>
+  );
+}
+
+const THEME_OPTIONS = [
+  { value: "system", label: "System theme", icon: Monitor },
+  { value: "light", label: "Light theme", icon: Sun },
+  { value: "dark", label: "Dark theme", icon: Moon },
+];
+
+export function ThemeSelect({ id = "theme-control" }) {
   const { theme, setTheme, resolvedTheme } = useTheme();
-  const ThemeIcon = theme === "light" ? Sun : theme === "dark" ? Moon : Monitor;
 
   return (
-    <div className="theme-picker-wrap">
-      <ThemeIcon size={15} className="theme-picker-icon" aria-hidden="true" />
-      <label htmlFor={id} className="sr-only">
-        Color theme
-      </label>
-      <select
-        id={id}
-        aria-label="Color theme"
-        value={theme}
-        onChange={(e) => setTheme(e.target.value)}
-        className={["ui-select", "theme-select", compact ? "theme-select-compact" : ""]
-          .filter(Boolean)
-          .join(" ")}
-        title={`Theme: ${theme} (active: ${resolvedTheme})`}
-      >
-        <option value="system">System</option>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
-      </select>
+    <div
+      id={id}
+      className="theme-control"
+      role="radiogroup"
+      aria-label="Color theme"
+      title={`Theme: ${theme} (active: ${resolvedTheme})`}
+    >
+      {THEME_OPTIONS.map((opt) => {
+        const Icon = opt.icon;
+        const checked = theme === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={checked}
+            aria-label={opt.label}
+            title={opt.label}
+            className="theme-control-btn"
+            onClick={() => setTheme(opt.value)}
+          >
+            <Icon size={13} aria-hidden="true" />
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -87,21 +131,12 @@ export default function Navbar({
             className={`nav-brand ${currentPath === "/" ? "active" : ""}`}
             onClick={(e) => handleLinkClick(e, "/")}
           >
-            <span className="brand-mark" aria-hidden="true">
-              <Link2 size={16} />
-            </span>
+            <BrandMark />
             <span>Shortener</span>
           </a>
 
           <div className="nav-links">
-            <a
-              href="/"
-              className={`nav-link guest-nav-shorten-link ${currentPath === "/" ? "active" : ""}`}
-              onClick={(e) => handleLinkClick(e, "/")}
-            >
-              Shorten
-            </a>
-            <ThemeSelect id="guest-theme-select" compact />
+            <ThemeSelect id="guest-theme-control" />
             <a
               href="/login"
               className={`nav-link ${currentPath === "/login" ? "active" : ""}`}
@@ -163,15 +198,13 @@ export default function Navbar({
             className="nav-brand mobile-brand-link"
             onClick={(e) => handleLinkClick(e, "/")}
           >
-            <span className="brand-mark" aria-hidden="true">
-              <Link2 size={15} />
-            </span>
+            <BrandMark />
             <span>Shortener</span>
           </a>
         </div>
 
         <div className="workspace-topbar-right">
-          <ThemeSelect id="workspace-theme-select" compact />
+          <ThemeSelect id="workspace-theme-control" />
           <span className="user-pill" title={user?.email || ""}>
             {user?.email}
           </span>
@@ -203,9 +236,7 @@ export default function Navbar({
             className="nav-brand sidebar-brand-link"
             onClick={(e) => handleLinkClick(e, "/")}
           >
-            <span className="brand-mark" aria-hidden="true">
-              <Link2 size={14} />
-            </span>
+            <BrandMark />
             <span className={sidebarCollapsed ? "sr-only" : ""}>Shortener</span>
           </a>
 
