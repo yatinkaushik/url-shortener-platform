@@ -239,7 +239,7 @@ export default function Navbar({
               onClick={() => setProfileOpen((v) => !v)}
               title={user?.email || "Account"}
             >
-              {getAvatarInitials(user?.email)}
+              <span aria-hidden="true">{getAvatarInitials(user?.email)}</span>
             </button>
 
             {profileOpen && (
