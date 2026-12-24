@@ -111,6 +111,27 @@ export function formatExpirationDateTime(isoString) {
   });
 }
 
+export function formatUtcBucketLabel(isoString, granularity = "day") {
+  if (!isoString) return "";
+  const dt = new Date(isoString);
+  if (Number.isNaN(dt.getTime())) return "";
+  if (granularity === "hour") {
+    const datePart = dt.toLocaleDateString("en-US", {
+      timeZone: "UTC",
+      month: "short",
+      day: "numeric",
+    });
+    const hh = String(dt.getUTCHours()).padStart(2, "0");
+    return `${datePart}, ${hh}:00 UTC`;
+  }
+  return dt.toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
 export function formatClicksCount(n) {
   return `${n} ${n === 1 ? "click" : "clicks"}`;
 }
