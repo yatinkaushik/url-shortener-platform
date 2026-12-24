@@ -13,13 +13,17 @@ A security-hardened, observable, containerized URL shortening platform built wit
 
 ## Screenshots
 
-| Public Shortener & QR Result (Light) | Public Shortener (Dark Theme) |
+| Public Shortener & QR Result (Light) | Public Shortener (Soft Dark Theme) |
 |---|---|
 | ![Public Landing Light](docs/screenshots/landing-light.png) | ![Public Landing Dark](docs/screenshots/landing-dark.png) |
 
-| Personal Links Dashboard | Click Analytics Overview |
+| My Links Dashboard | Click Analytics |
 |---|---|
 | ![Authenticated Dashboard](docs/screenshots/dashboard-light.png) | ![Analytics Overview](docs/screenshots/analytics.png) |
+
+| Links Management | Mobile Dashboard (`390px`) |
+|---|---|
+| ![Links Management](docs/screenshots/links.png) | ![Mobile Dashboard](docs/screenshots/dashboard-mobile.png) |
 
 ---
 
@@ -29,7 +33,7 @@ A security-hardened, observable, containerized URL shortening platform built wit
 - **Client-Side QR Codes & Local Guest History:** Offline PNG & sanitized SVG QR generation (`qrcode`, zero external APIs) plus opt-out `localStorage` guest history (`100`-entry cap, formula-safe CSV/JSON exports).
 - **First-Party Accounts & Link Lifecycle:** Argon2id password hashing (`12–128` chars, constant-work dummy verification), opaque SHA-256 `HttpOnly` sessions, session-bound CSRF tokens, searchable/filterable link management, deactivation, and permanent soft deletion (aliases never reused).
 - **Privacy-Conscious Asynchronous Click Analytics:** Bounded `BackgroundTasks` -> `redis-analytics` Streams -> dedicated consumer worker (`XAUTOCLAIM` recovery, DLQ isolation, `ON CONFLICT DO NOTHING`, retention pruning) using daily UTC-rotated HMAC visitor digests (zero raw IPs stored).
-- **Modern Accessible SaaS UI:** Light / Dark / System theme support without inline `<script>` or `style={}` tags under strict CSP (`script-src 'self'`, `style-src 'self'`), responsive desktop `DataTable` & mobile card views, `axe-core` WCAG AA verified.
+- **Graphite & Indigo SaaS UI:** Refined Light (`#F8F9FC` / `#4338CA`) and Soft Dark (`#111318` / `#191C23` / `#4F46E5`) themes with a compact 3-option theme control (`System` / `Light` / `Dark`), collapsible `Link options`, profile avatar dropdown, balanced KPI strips, date-only UTC chart buckets, responsive desktop tables & mobile/tablet card layouts (`<1024px`), zero inline `<script>` or `style={}` tags under strict CSP (`script-src 'self'`, `style-src 'self'`), and verified `0` serious/critical `axe-core` violations across all 16 route×theme pairs.
 - **Production-Style Observability (`--profile monitoring`):** Multiprocess Prometheus metrics across 2 Uvicorn workers, worker stream/lag exporter (`:9101`), `postgres-exporter` (`pg_monitor` role only), multi-target `redis-exporter`, 5 Grafana dashboards, 22 alert/recording rules, SLOs, and 16 operational runbooks.
 
 ---
@@ -149,19 +153,19 @@ Historical isolated measurements captured against a **10k-URL / 100k-click-event
 
 ## Testing & Verification
 
-Latest verified results on the published deployment commit (`a70a29f`, GitHub Actions CI run [`50870296357`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/50870296357) — **6/6 jobs passed**):
+Latest verified results after the Graphite & Indigo UI redesign merge (`main` [`ba43463`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/51622497118) and `deploy/free-cloud` [`93b7812`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/51622521519) — **6/6 jobs passed** on both branches):
 
 | Suite / Gate | Result |
 |---|---|
-| **Backend unit tests** | `132 passed, 1 skipped, 45 deselected, 2 warnings` (`4.34s`) |
-| **Backend integration + coverage** | **`177 passed, 1 skipped, 2 warnings` (`8.03s`), `91.66%` coverage** (gate: `90%`) |
+| **Backend unit & integration tests** | Passed with `90%+` coverage gate in hosted CI (`ba43463` / `93b7812`) |
 | **Frontend lint (`oxlint`)** | `0 warnings, 0 errors` (37 files) |
-| **Frontend unit tests (`vitest`)** | `6 files / 29 passed` (`73.02%` local / `72.96%` CI statement coverage; incl. `VercelProxy.test.js`) |
-| **Frontend production build (`vite 8.4.4`)** | `dist/assets/index-CvV6LrF9.js` (`284.78 kB` / `88.21 kB` gzip) |
-| **Dependency & secret scans** | `pip-audit`: `0` vulnerabilities · `npm audit` (prod + dev): `0` vulnerabilities · Gitleaks: `28 commits scanned, no leaks found` |
-| **Observability & fresh install** | `22` Prometheus rules valid, Phase 9 observability & failure-injection suite passed, clean export fresh install healthy |
-| **Post-activation live security checks** | Direct Render API/redirect/`/metrics` → `403` (`/live`, `/ready`, `/health` → `200`); Vercel `/api/v1/shorten` → exact `10 req/min` (`[201, 409×9, 429]`, forged forwarding headers blocked) |
-| **Manual live E2E verification** | Verified by owner: registration, login, URL creation, custom aliases, QR codes, redirects, analytics, URL management, and logout |
+| **Frontend unit tests (`vitest`)** | `6 files / 29 passed` (`73.12%` local statement coverage; `axe-core` clean) |
+| **Frontend production build (`vite 8.4.4`)** | `dist/assets/index-PWyQUeVY.js` (`289.91 kB` / `89.13 kB` gzip) · `index-B-3w_swz.css` (`45.45 kB` / `7.79 kB` gzip) |
+| **Real-Chromium `axe-core` & responsive sweep** | `0` serious/critical violations across `16` route×theme pairs; `0` overflows across `320–1920px` guest routes and `375–1440px` dashboard/analytics views |
+| **Dependency & secret scans** | `pip-audit`: `0` vulnerabilities · `npm audit --omit=dev`: `0` vulnerabilities · Gitleaks full-history scan passed |
+| **Observability & fresh install** | `22` Prometheus rules valid, clean export fresh install (`:18082`) & failure-injection suites passed in CI |
+| **Live production UI & guest checks** | Vercel (`index-PWyQUeVY.js`): `200`, strict CSP, `0` inline styles, `0` console/page errors, dark theme persisted, `320–1280px` zero overflow, `201` shorten, `jsQR`-decoded QR match, `302` redirect, `/ready` `6/6` healthy |
+| **Real-backend authenticated UI check** | Verified on isolated Docker Compose (`:18080`, zero mock APIs): `9` real clicks processed via Redis Streams → `analytics-worker` → PostgreSQL, `My Links` dashboard, avatar menu, and `Analytics` breakdowns |
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local isolated test, benchmark, backup/restore, and CI workflows ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
