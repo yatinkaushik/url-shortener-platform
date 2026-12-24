@@ -1559,3 +1559,28 @@ a:hover {
     width: 100%;
   }
 }
+
+@media (max-width: 360px) {
+  .guest-top-nav {
+    gap: 0.35rem;
+    padding: 0 0.65rem;
+  }
+
+  .guest-top-nav .nav-brand > span:not(.brand-mark) {
+    display: none;
+  }
+
+  .guest-top-nav .nav-links {
+    gap: 0.25rem;
+  }
+
+  .guest-top-nav .nav-link {
+    padding: 0.32rem 0.48rem;
+    font-size: var(--text-xs);
+  }
+
+  .guest-top-nav .theme-control-btn {
+    width: 22px;
+    height: 22px;
+  }
+}
