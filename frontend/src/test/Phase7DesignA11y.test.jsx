@@ -224,7 +224,7 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     window.history.pushState({}, "", "/dashboard");
     const { container, unmount } = render(<App />);
     expect(
-      await screen.findByRole("heading", { name: /My Links Dashboard/i }, { timeout: 3000 })
+      await screen.findByRole("heading", { name: /^My Links$/i }, { timeout: 3000 })
     ).toBeInTheDocument();
     expect(
       await screen.findByText(/Recent analytics summary is currently unavailable/i)
@@ -259,6 +259,13 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("button", { name: /Confirm revoke/i })).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: /Cancel/i }));
+
+    // Profile avatar dropdown menu opens and closes with Escape
+    const avatarBtn = screen.getByRole("button", { name: /Account menu for/i });
+    await user.click(avatarBtn);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     unmount();
 
     // Healthy Overview with analytics chart renders cleanly without violations
@@ -267,7 +274,8 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     window.history.pushState({}, "", "/dashboard");
     const ov = render(<App />);
     expect(await screen.findByText(/7-Day Redirect Activity/i)).toBeInTheDocument();
-    expect(screen.getByText(/7d Redirects/i)).toBeInTheDocument();
+    expect(screen.getByText(/Clicks \(7 days\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Est\. unique visitors \(7 days\)/i)).toBeInTheDocument();
     await runAxeNoViolations(ov.container);
     ov.unmount();
   });

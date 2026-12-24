@@ -116,7 +116,7 @@ export default function HistoryList({
       </div>
 
       <p className="privacy-notice">
-        Saved only in this browser (unencrypted). Removing an entry here does not delete the link
+        Stored locally in this browser (unencrypted). Removing an entry does not delete the link
         from the server.
       </p>
 

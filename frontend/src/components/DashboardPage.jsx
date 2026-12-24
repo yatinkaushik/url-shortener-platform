@@ -74,7 +74,7 @@ function getLegacyStatusClass(status) {
 export default function DashboardPage({ mode = "overview", onNavigate, onNotify }) {
   const { authenticated, loading: authLoading, csrfToken, ensureCsrf, handleSessionExpired } =
     useAuth();
-  const isMobile = useMediaQuery("(max-width: 767px)");
+  const isMobile = useMediaQuery("(max-width: 1023px)");
 
   const [linksData, setLinksData] = useState({
     items: [],
@@ -400,8 +400,12 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
       <PageHeader
         id="dashboard-heading"
         icon={isOverview ? LayoutDashboard : FolderKanban}
-        title={isOverview ? "My Links Dashboard" : "My Links"}
-        description="Account-owned links are stored privately in your account, separate from browser-local guest history. Deleting an owned link permanently disables redirects and keeps its alias reserved."
+        title="My Links"
+        description={
+          isOverview
+            ? "Manage and track your account links."
+            : "Search, edit, deactivate, or delete your account links."
+        }
         actions={
           <>
             {isOverview && (
@@ -424,8 +428,11 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
 
       {isOverview && (
         <>
-          <div className="kpi-strip" aria-label="Owned link summary">
-            <StatCard label="Total Links" value={counts.total} icon={Link2} />
+          <div
+            className={`kpi-strip ${overviewAnalytics ? "kpi-strip-6" : "kpi-strip-overview-4"}`}
+            aria-label="Owned link summary"
+          >
+            <StatCard label="Total links" value={counts.total} icon={Link2} />
             <StatCard label="Active" value={counts.active} tone="active" icon={Activity} />
             <StatCard label="Expired" value={counts.expired} tone="danger" icon={Clock} />
             <StatCard
@@ -437,15 +444,15 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
             {overviewAnalytics && (
               <>
                 <StatCard
-                  label="7d Redirects"
+                  label="Clicks (7 days)"
                   value={overviewAnalytics.total_clicks}
-                  hint={`${overviewAnalytics.retention_days}d retention`}
+                  tooltip={`Eligible redirects in the last 7 days. Events are retained for ${overviewAnalytics.retention_days} days (~1–5s processing delay).`}
                   icon={MousePointerClick}
                 />
                 <StatCard
-                  label="7d Est. Unique"
+                  label="Est. unique visitors (7 days)"
                   value={overviewAnalytics.estimated_unique_visitors}
-                  hint="Daily UTC HMAC est."
+                  tooltip="Estimated upper bound using daily UTC-rotated HMAC visitor digests. Raw visitor IPs are never stored."
                   icon={Users}
                 />
               </>

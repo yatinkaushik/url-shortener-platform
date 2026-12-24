@@ -1,5 +1,5 @@
 import React from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, Info } from "lucide-react";
 import { Button } from "./Button";
 
 export function Card({ subtle = false, className = "", children, ...props }) {
@@ -13,7 +13,7 @@ export function Card({ subtle = false, className = "", children, ...props }) {
   );
 }
 
-export function StatCard({ label, value, hint, valueTestId, tone = "default", icon: Icon }) {
+export function StatCard({ label, value, hint, tooltip, valueTestId, tone = "default", icon: Icon }) {
   const valueClass =
     tone === "active"
       ? "stat-active"
@@ -28,7 +28,20 @@ export function StatCard({ label, value, hint, valueTestId, tone = "default", ic
   return (
     <div className="ui-stat-card">
       <div className="ui-stat-top">
-        <span className="ui-stat-label">{label}</span>
+        <span className="ui-stat-label-wrap">
+          <span className="ui-stat-label">{label}</span>
+          {tooltip && (
+            <button
+              type="button"
+              className="ui-info-tip"
+              data-tooltip={tooltip}
+              aria-label={`${label}: ${tooltip}`}
+              title={tooltip}
+            >
+              <Info size={12} aria-hidden="true" />
+            </button>
+          )}
+        </span>
         {Icon && <Icon size={13} className="text-muted-icon" aria-hidden="true" />}
       </div>
       <strong className={["ui-stat-value", valueClass].filter(Boolean).join(" ")} data-testid={valueTestId}>

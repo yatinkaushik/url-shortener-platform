@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Check } from "lucide-react";
+import { Check, Info } from "lucide-react";
 import { useAuth } from "../context/authState";
 import { BrandMark } from "./Navbar";
 import {
@@ -62,10 +62,12 @@ export function LoginPage({ onNavigate }) {
         </div>
 
         {authMode === "local_dev" && (
-          <Alert variant="info">
-            Local-development mode is active. Email ownership verification and self-service password
-            recovery are disabled until an email service is configured.
-          </Alert>
+          <p className="ui-notice-subtle" role="note">
+            <Info size={13} aria-hidden="true" />
+            <span>
+              Local dev mode — email verification and password recovery are disabled.
+            </span>
+          </p>
         )}
 
         {sessionNotice && <Alert variant="error">{sessionNotice}</Alert>}
@@ -214,33 +216,39 @@ export function RegisterPage({ onNavigate }) {
         </div>
 
         {authMode === "local_dev" && (
-          <Alert variant="info">
-            Local-development mode: emails are syntax-validated only (no verification email sent).
-            Guest links created before signing in stay in browser-local history only.
-          </Alert>
+          <p className="ui-notice-subtle" role="note">
+            <Info size={13} aria-hidden="true" />
+            <span>
+              Local dev mode — emails are syntax-validated only. Guest links stay in this browser.
+            </span>
+          </p>
         )}
 
         {registrationMode === "disabled" ? (
-          <Alert variant="info">
-            Public account registration is disabled in this demo. Anonymous URL shortening remains
-            available, or you can{" "}
-            <a
-              href="/login"
-              onClick={(e) => {
-                e.preventDefault();
-                onNavigate("/login");
-              }}
-            >
-              sign in with an existing account
-            </a>
-            .
-          </Alert>
+          <p className="ui-notice-subtle" role="status">
+            <Info size={13} aria-hidden="true" />
+            <span>
+              Public account registration is disabled in this demo. Anonymous shortening remains
+              available, or{" "}
+              <a
+                href="/login"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onNavigate("/login");
+                }}
+              >
+                sign in
+              </a>
+              .
+            </span>
+          </p>
         ) : (
           <form onSubmit={handleSubmit} noValidate>
             {registrationMode === "invite_only" && (
-              <Alert variant="info">
-                Invite-only demo mode: enter a valid invitation code to create an account.
-              </Alert>
+              <p className="ui-notice-subtle" role="note">
+                <Info size={13} aria-hidden="true" />
+                <span>Invite-only mode: enter a valid invitation code to register.</span>
+              </p>
             )}
 
             <Input

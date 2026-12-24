@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   ChevronLeft,
@@ -90,6 +90,16 @@ export function ThemeSelect({ id = "theme-control" }) {
   );
 }
 
+function getAvatarInitials(email) {
+  const local = (email || "").split("@")[0].trim();
+  if (!local) return "U";
+  const parts = local.split(/[._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return local.slice(0, 2).toUpperCase();
+}
+
 export default function Navbar({
   currentPath,
   onNavigate,
@@ -98,26 +108,40 @@ export default function Navbar({
 }) {
   const { authenticated, user, logout } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const profileRef = useRef(null);
 
   useEffect(() => {
-    if (!mobileOpen) return undefined;
+    if (!mobileOpen && !profileOpen) return undefined;
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         setMobileOpen(false);
+        setProfileOpen(false);
+      }
+    };
+    const onMouseDown = (e) => {
+      if (profileOpen && profileRef.current && !profileRef.current.contains(e.target)) {
+        setProfileOpen(false);
       }
     };
     document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [mobileOpen]);
+    document.addEventListener("mousedown", onMouseDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [mobileOpen, profileOpen]);
 
   const handleLinkClick = (e, path) => {
     e.preventDefault();
     setMobileOpen(false);
+    setProfileOpen(false);
     onNavigate(path);
   };
 
   const handleLogout = async () => {
     setMobileOpen(false);
+    setProfileOpen(false);
     await logout();
     onNavigate("/");
   };
@@ -205,9 +229,58 @@ export default function Navbar({
 
         <div className="workspace-topbar-right">
           <ThemeSelect id="workspace-theme-control" />
-          <span className="user-pill" title={user?.email || ""}>
-            {user?.email}
-          </span>
+          <div className="profile-menu-wrap" ref={profileRef}>
+            <button
+              type="button"
+              className="profile-avatar-btn"
+              aria-label={`Account menu for ${user?.email || "user"}`}
+              aria-haspopup="menu"
+              aria-expanded={profileOpen}
+              onClick={() => setProfileOpen((v) => !v)}
+              title={user?.email || "Account"}
+            >
+              {getAvatarInitials(user?.email)}
+            </button>
+
+            {profileOpen && (
+              <div className="profile-dropdown" role="menu" aria-label="Account menu">
+                <div className="profile-dropdown-header">
+                  <span className="profile-dropdown-email" title={user?.email || ""}>
+                    {user?.email}
+                  </span>
+                  <span className="profile-dropdown-meta">Signed in</span>
+                </div>
+                <a
+                  href="/account"
+                  role="menuitem"
+                  className="profile-dropdown-item"
+                  onClick={(e) => handleLinkClick(e, "/account")}
+                >
+                  <Shield size={14} aria-hidden="true" />
+                  <span>Account &amp; Security</span>
+                </a>
+                <a
+                  href="/settings"
+                  role="menuitem"
+                  className="profile-dropdown-item"
+                  onClick={(e) => handleLinkClick(e, "/settings")}
+                >
+                  <Settings size={14} aria-hidden="true" />
+                  <span>Settings</span>
+                </a>
+                <div className="profile-dropdown-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-dropdown-item profile-dropdown-danger"
+                  onClick={handleLogout}
+                >
+                  <LogOut size={14} aria-hidden="true" />
+                  <span>Sign out</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 

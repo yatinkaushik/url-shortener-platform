@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Database,
+  Info,
   KeyRound,
   LogOut,
   Monitor,
@@ -183,11 +184,14 @@ export function AccountPage({ onNavigate, onNotify }) {
         }
       />
 
-      <Alert variant="info">
-        Auth mode: <strong>{authMode}</strong> · Member since:{" "}
-        {user?.created_at ? formatExpirationDateTime(user.created_at) : "Active"}. Email changes,
-        2FA, and password recovery remain disabled until outbound email delivery is configured.
-      </Alert>
+      <p className="ui-notice-subtle" role="note">
+        <Info size={13} aria-hidden="true" />
+        <span>
+          Mode: <strong>{authMode}</strong> · Member since{" "}
+          {user?.created_at ? formatExpirationDateTime(user.created_at) : "Active"}. Email changes,
+          2FA, and password recovery require outbound email delivery.
+        </span>
+      </p>
 
       <div className="two-col-grid">
         <Card>

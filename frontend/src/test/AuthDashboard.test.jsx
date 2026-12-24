@@ -197,7 +197,7 @@ describe("Authentication and Personal Link Dashboard", () => {
     await user.type(screen.getByLabelText(/Confirm Password/i), "CorrectHorse-Battery-2026");
     await user.click(screen.getByRole("button", { name: /Create Account/i }));
 
-    expect(await screen.findByRole("heading", { name: /My Links Dashboard/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^My Links$/i })).toBeInTheDocument();
     const regCall = calls.find((c) => c.url === "/api/v1/auth/register");
     expect(regCall.credentials).toBe("same-origin");
     expect(regCall.headers["X-CSRF-Token"]).toBe("a.1.anon_csrf");
@@ -219,13 +219,13 @@ describe("Authentication and Personal Link Dashboard", () => {
     await user.clear(screen.getByLabelText(/Password/i));
     await user.type(screen.getByLabelText(/Password/i), "ValidPassword-2026!");
     await user.click(screen.getByRole("button", { name: /^Sign In$/i }));
-    expect(await screen.findByRole("heading", { name: /My Links Dashboard/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^My Links$/i })).toBeInTheDocument();
     unmount();
 
     // Session restoration after reload
     createApiMock({ initialAuth: true });
     render(<App />);
-    expect(await screen.findByRole("heading", { name: /My Links Dashboard/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^My Links$/i })).toBeInTheDocument();
   });
 
   it("lists, searches, filters, and paginates owned links while keeping localStorage history separate", async () => {
@@ -348,7 +348,7 @@ describe("Authentication and Personal Link Dashboard", () => {
     await user.type(screen.getByLabelText(/Email Address/i), "alice@example.com");
     await user.type(screen.getByLabelText(/Password/i), "ValidPassword-2026!");
     await user.click(screen.getByRole("button", { name: /^Sign In$/i }));
-    expect(await screen.findByRole("heading", { name: /My Links Dashboard/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^My Links$/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Log out/i }));
     expect(await screen.findByRole("heading", { name: /Shorten\. Share\. Track\./i })).toBeInTheDocument();

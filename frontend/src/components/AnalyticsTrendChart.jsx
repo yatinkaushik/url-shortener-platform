@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { formatClicksCount, formatExpirationDateTime } from "../utils/validation";
+import { formatClicksCount, formatUtcBucketLabel } from "../utils/validation";
 import { Card } from "./ui";
 
 export default function AnalyticsTrendChart({
@@ -10,12 +10,12 @@ export default function AnalyticsTrendChart({
 }) {
   const [activeIndex, setActiveIndex] = useState(null);
 
-  const viewWidth = 640;
-  const viewHeight = compact ? 150 : 210;
+  const viewWidth = compact ? 720 : 960;
+  const viewHeight = compact ? 190 : 240;
   const leftPad = 42;
   const rightPad = 14;
-  const topPad = 14;
-  const bottomPad = 24;
+  const topPad = 16;
+  const bottomPad = 20;
   const plotW = viewWidth - leftPad - rightPad;
   const plotH = viewHeight - topPad - bottomPad;
 
@@ -24,7 +24,7 @@ export default function AnalyticsTrendChart({
     const mid = Math.ceil(maxVal / 2);
     const total = timeseries.reduce((acc, pt) => acc + pt.clicks, 0);
     const slot = plotW / Math.max(1, timeseries.length);
-    const bar = Math.max(4, Math.min(26, slot * 0.56));
+    const bar = Math.max(6, Math.min(34, slot * 0.52));
     return {
       maxClicks: maxVal,
       totalInSeries: total,
@@ -44,27 +44,29 @@ export default function AnalyticsTrendChart({
 
   const activePoint =
     activeIndex !== null && timeseries[activeIndex] ? timeseries[activeIndex] : null;
+  const formatBucket = (iso) => formatUtcBucketLabel(iso, granularity);
 
   return (
-    <Card className="chart-card">
+    <Card className={`chart-card ${compact ? "chart-card-compact" : ""}`}>
       <div className="chart-header-row">
         <div>
           <h2 className="section-title">{title}</h2>
           <p className="ui-hint" aria-live="polite">
             {activePoint
-              ? `${formatExpirationDateTime(activePoint.bucket_utc)}: ${formatClicksCount(activePoint.clicks)} (${activePoint.estimated_unique_visitors} est. unique)`
-              : `Total across range: ${formatClicksCount(totalInSeries)}. Hover or focus bars for bucket totals.`}
+              ? `${formatBucket(activePoint.bucket_utc)}${granularity === "day" ? " UTC" : ""}: ${formatClicksCount(activePoint.clicks)} (${activePoint.estimated_unique_visitors} est. unique)`
+              : `${totalInSeries.toLocaleString()} total clicks in range. Hover bars for details.`}
           </p>
         </div>
 
         <div className="chart-legend" aria-hidden="true">
           <span className="chart-legend-swatch" />
-          <span>Redirects ({granularity === "hour" ? "Hourly UTC" : "Daily UTC"})</span>
+          <span>{granularity === "hour" ? "Hourly (UTC)" : "Daily (UTC)"}</span>
         </div>
       </div>
 
       <svg
         viewBox={`0 0 ${viewWidth} ${viewHeight}`}
+        preserveAspectRatio="xMidYMid meet"
         role="img"
         aria-label={`Click trend bar chart (${granularity}) showing ${totalInSeries} total clicks`}
         className="analytics-svg-chart"
@@ -93,7 +95,8 @@ export default function AnalyticsTrendChart({
           const heightPx = pt.clicks === 0 ? 2 : Math.max(4, (pt.clicks / maxClicks) * plotH);
           const x = leftPad + idx * slotW + (slotW - barW) / 2;
           const y = topPad + plotH - heightPx;
-          const label = `${formatExpirationDateTime(pt.bucket_utc)}: ${formatClicksCount(pt.clicks)}, ${pt.estimated_unique_visitors} est. unique`;
+          const bucketText = `${formatBucket(pt.bucket_utc)}${granularity === "day" ? " UTC" : ""}`;
+          const label = `${bucketText}: ${formatClicksCount(pt.clicks)}, ${pt.estimated_unique_visitors} est. unique`;
           const isZero = pt.clicks === 0;
           const isSelected = activeIndex === idx;
           return (
@@ -120,28 +123,31 @@ export default function AnalyticsTrendChart({
       </svg>
 
       <div className="chart-axis-row">
-        <span>{formatExpirationDateTime(timeseries[0].bucket_utc)}</span>
-        <span>{formatExpirationDateTime(timeseries[timeseries.length - 1].bucket_utc)}</span>
+        <span>{formatBucket(timeseries[0].bucket_utc)}</span>
+        <span className="chart-utc-note">
+          {granularity === "hour" ? "UTC hourly buckets" : "UTC daily buckets"}
+        </span>
+        <span>{formatBucket(timeseries[timeseries.length - 1].bucket_utc)}</span>
       </div>
 
       {!compact && (
         <details className="chart-summary-details">
-          <summary>View chart data table ({timeseries.length} buckets)</summary>
+          <summary>View data table ({timeseries.length} buckets)</summary>
           <div className="ui-table-wrap mt-2">
             <table className="ui-table">
               <thead>
                 <tr>
-                  <th scope="col">Bucket (UTC)</th>
-                  <th scope="col">Redirects</th>
-                  <th scope="col">Est. Unique</th>
+                  <th scope="col">{granularity === "hour" ? "Hour (UTC)" : "Date (UTC)"}</th>
+                  <th scope="col">Clicks</th>
+                  <th scope="col">Est. unique</th>
                 </tr>
               </thead>
               <tbody>
                 {timeseries.map((pt) => (
                   <tr key={pt.bucket_utc}>
-                    <td>{formatExpirationDateTime(pt.bucket_utc)}</td>
-                    <td>{pt.clicks}</td>
-                    <td>{pt.estimated_unique_visitors}</td>
+                    <td>{formatBucket(pt.bucket_utc)}</td>
+                    <td>{pt.clicks.toLocaleString()}</td>
+                    <td>{pt.estimated_unique_visitors.toLocaleString()}</td>
                   </tr>
                 ))}
               </tbody>

@@ -17,7 +17,7 @@ import {
 } from "../api/urlShortenerApi";
 import { useAuth } from "../context/authState";
 import { triggerTextDownload } from "../utils/exportHistory";
-import { formatClicksCount, formatExpirationDateTime } from "../utils/validation";
+import { formatClicksCount, formatUtcBucketLabel } from "../utils/validation";
 import AnalyticsTrendChart from "./AnalyticsTrendChart";
 import {
   Alert,
@@ -226,8 +226,8 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
       <PageHeader
         id="analytics-heading"
         icon={BarChart3}
-        title={shortCode ? `Analytics: /${shortCode}` : "Click Analytics Overview"}
-        description={`Processed asynchronously via Redis Streams (typical delay ~1–5s). Events are retained for ${data?.retention_days || 90} days; unique visitor estimates partition by UTC day.`}
+        title={shortCode ? `Analytics: /${shortCode}` : "Analytics"}
+        description={`Aggregated in UTC (~1–5s delay). Data retained for ${data?.retention_days || 90} days; unique counts are privacy-safe estimates.`}
         actions={
           <div className="export-actions">
             <Button
@@ -251,24 +251,26 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
       />
 
       <div className="analytics-controls">
-        <div className="ui-segmented" role="group" aria-label="Date range presets">
-          {PRESETS.map((p) => (
+        <div className="analytics-controls-wrap">
+          <div className="ui-segmented" role="group" aria-label="Date range presets">
+            {PRESETS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`ui-seg-btn ${preset === p.id ? "is-active primary-action-btn" : ""}`}
+                onClick={() => selectPreset(p.id)}
+              >
+                {p.label}
+              </button>
+            ))}
             <button
-              key={p.id}
               type="button"
-              className={`ui-seg-btn ${preset === p.id ? "is-active primary-action-btn" : ""}`}
-              onClick={() => selectPreset(p.id)}
+              className={`ui-seg-btn ${preset === "custom" ? "is-active primary-action-btn" : ""}`}
+              onClick={() => selectPreset("custom")}
             >
-              {p.label}
+              Custom
             </button>
-          ))}
-          <button
-            type="button"
-            className={`ui-seg-btn ${preset === "custom" ? "is-active primary-action-btn" : ""}`}
-            onClick={() => selectPreset("custom")}
-          >
-            Custom
-          </button>
+          </div>
         </div>
 
         <Checkbox
@@ -322,7 +324,7 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
 
       {loading ? (
         <div className="page-loading-stack" aria-label="Loading analytics">
-          <div className="kpi-strip">
+          <div className="kpi-strip kpi-strip-4">
             <Skeleton variant="card" />
             <Skeleton variant="card" />
             <Skeleton variant="card" />
@@ -361,35 +363,36 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
             </Card>
           )}
 
-          <div className="kpi-strip">
+          <div className="kpi-strip kpi-strip-4">
             <StatCard
-              label="Total Redirects"
+              label="Total clicks"
               value={data.total_clicks}
               valueTestId="analytics-total-clicks"
               hint={`${data.human_clicks.toLocaleString()} standard · ${data.bot_clicks.toLocaleString()} bot`}
               icon={MousePointerClick}
             />
             <StatCard
-              label="Est. Unique Visitors"
+              label="Est. unique visitors"
               value={data.estimated_unique_visitors}
               valueTestId="analytics-unique-visitors"
               tone="active"
-              hint="Daily UTC HMAC est."
+              tooltip="Estimated upper bound partitioned by UTC day using rotated HMAC digests. Raw visitor IPs are never stored."
+              hint="UTC daily estimate"
               icon={Users}
             />
             <StatCard
-              label="Daily Average"
+              label="Daily average"
               value={data.daily_average_clicks}
-              hint={includeBots ? "All redirects / day" : "Standard / day"}
+              hint={includeBots ? "All clicks / day" : "Standard / day"}
               icon={CalendarClock}
             />
             <StatCard
-              label={`Peak ${data.granularity === "hour" ? "Hour" : "Day"}`}
+              label={`Peak ${data.granularity === "hour" ? "hour" : "day"}`}
               value={data.peak_bucket ? data.peak_bucket.clicks : 0}
               hint={
                 data.peak_bucket
-                  ? formatExpirationDateTime(data.peak_bucket.bucket_utc)
-                  : "No redirects yet"
+                  ? `${formatUtcBucketLabel(data.peak_bucket.bucket_utc, data.granularity)}${data.granularity === "day" ? " (UTC)" : ""}`
+                  : "No clicks yet"
               }
               icon={Bot}
             />
