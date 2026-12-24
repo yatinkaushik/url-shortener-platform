@@ -233,13 +233,13 @@ export default function Navbar({
             <button
               type="button"
               className="profile-avatar-btn"
-              aria-label={`Account menu for ${user?.email || "user"}`}
+              aria-label={`${getAvatarInitials(user?.email)} account menu for ${user?.email || "user"}`}
               aria-haspopup="menu"
               aria-expanded={profileOpen}
               onClick={() => setProfileOpen((v) => !v)}
               title={user?.email || "Account"}
             >
-              <span aria-hidden="true">{getAvatarInitials(user?.email)}</span>
+              {getAvatarInitials(user?.email)}
             </button>
 
             {profileOpen && (
