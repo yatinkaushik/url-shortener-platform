@@ -144,24 +144,30 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     mockApi({ authenticated: false });
 
     const { container } = render(<App />);
-    const themeSelect = await screen.findByLabelText(/Color theme/i);
-    expect(themeSelect).toHaveValue("system");
+    const themeGroup = await screen.findByRole("radiogroup", { name: /Color theme/i });
+    const systemRadio = within(themeGroup).getByRole("radio", { name: /System theme/i });
+    const lightRadio = within(themeGroup).getByRole("radio", { name: /Light theme/i });
+    const darkRadio = within(themeGroup).getByRole("radio", { name: /Dark theme/i });
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
 
-    await user.selectOptions(themeSelect, "dark");
+    await user.click(darkRadio);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
     expect(container.querySelectorAll("[style]").length).toBe(0);
     await runAxeNoViolations(container);
 
-    await user.selectOptions(themeSelect, "light");
+    await user.click(lightRadio);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
     expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+    expect(lightRadio).toHaveAttribute("aria-checked", "true");
     await runAxeNoViolations(container);
 
-    await user.selectOptions(themeSelect, "system");
+    await user.click(systemRadio);
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("system");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
   });
 
   it("toggles password visibility, keyboard-escapes QR dialog, and checks auth views with axe", async () => {
@@ -218,7 +224,7 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     window.history.pushState({}, "", "/dashboard");
     const { container, unmount } = render(<App />);
     expect(
-      await screen.findByRole("heading", { name: /My Links Dashboard/i }, { timeout: 3000 })
+      await screen.findByRole("heading", { name: /^My Links$/i }, { timeout: 3000 })
     ).toBeInTheDocument();
     expect(
       await screen.findByText(/Recent analytics summary is currently unavailable/i)
@@ -253,6 +259,13 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("button", { name: /Confirm revoke/i })).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: /Cancel/i }));
+
+    // Profile avatar dropdown menu opens and closes with Escape
+    const avatarBtn = screen.getByRole("button", { name: /Account menu for/i });
+    await user.click(avatarBtn);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     unmount();
 
     // Healthy Overview with analytics chart renders cleanly without violations
@@ -261,7 +274,8 @@ describe("Phase 7 Design System, Themes, Navigation, and Accessibility", () => {
     window.history.pushState({}, "", "/dashboard");
     const ov = render(<App />);
     expect(await screen.findByText(/7-Day Redirect Activity/i)).toBeInTheDocument();
-    expect(screen.getByText(/7d Redirects/i)).toBeInTheDocument();
+    expect(screen.getByText(/Clicks \(7 days\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Est\. unique visitors \(7 days\)/i)).toBeInTheDocument();
     await runAxeNoViolations(ov.container);
     ov.unmount();
   });

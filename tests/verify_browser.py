@@ -12,6 +12,18 @@ PRIMARY_URL = os.environ.get("PRIMARY_GATEWAY_URL", "http://localhost:8081")
 ISOLATED_URL = os.environ.get("TEST_GATEWAY_URL", "http://localhost:18080")
 
 
+def ensure_link_options_open(page):
+    toggle = page.locator("button.shorten-options-toggle")
+    if toggle.count() and toggle.first.get_attribute("aria-expanded") != "true":
+        toggle.first.click()
+        page.wait_for_selector("#link-options-panel")
+
+
+def select_theme(page, container_id, theme_value):
+    label = {"system": "System theme", "light": "Light theme", "dark": "Dark theme"}[theme_value]
+    page.locator(f"#{container_id} button[role='radio'][aria-label='{label}']").click()
+
+
 def verify_primary_readonly(browser):
     ctx = browser.new_context(viewport={"width": 1280, "height": 800})
     page = ctx.new_page()
@@ -27,8 +39,9 @@ def verify_primary_readonly(browser):
     title = page.title()
     assert title == "URL Shortener", f"Unexpected title on {PRIMARY_URL}: {title}"
     heading = page.locator("h1").inner_text().strip()
-    assert heading == "URL Shortener", heading
+    assert heading == "Shorten. Share. Track.", heading
 
+    ensure_link_options_open(page)
     first_opt = page.locator("#expiry option").first.inner_text()
     assert first_opt == "Never expires", first_opt
 
@@ -36,7 +49,7 @@ def verify_primary_readonly(browser):
         const bodyBg = getComputedStyle(document.body).backgroundColor;
         const root = document.getElementById('root');
         const rootBorder = getComputedStyle(root).borderLeftWidth;
-        const card = document.querySelector('.container').getBoundingClientRect();
+        const card = document.querySelector('.landing-shortener-card').getBoundingClientRect();
         return {
             bodyBg,
             rootBorder,
@@ -48,7 +61,7 @@ def verify_primary_readonly(browser):
             inlineStyles: document.querySelectorAll('[style]').length
         };
     }""")
-    assert layout["bodyBg"] in ("rgb(248, 250, 252)", "rgb(9, 13, 22)"), layout
+    assert layout["bodyBg"] in ("rgb(248, 249, 252)", "rgb(17, 19, 24)"), layout
     assert layout["rootBorder"] == "0px", layout
     assert layout["inlineStyles"] == 0, layout
     assert layout["sw"] <= layout["vw"], layout
@@ -101,6 +114,7 @@ def verify_isolated_e2e(browser):
     assert resp.status == 200, resp.status
 
     page.fill("#url", "https://example.com/playwright-e2e-test")
+    ensure_link_options_open(page)
     page.select_option("#expiry", "60")
 
     with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as api_resp_info:
@@ -230,30 +244,31 @@ console.log(out ? out.data : '');
 
     # Phase 4: LocalStorage history persistence across reload, export buttons, remove & clear
     page.reload(wait_until="networkidle")
-    history_items = page.locator(".history-list .history-item")
-    assert history_items.count() == 2, history_items.count()
+    history_rows = page.locator("table[aria-label='Local link history'] tbody tr")
+    assert history_rows.count() == 2, history_rows.count()
     assert page.locator("button:has-text('Export JSON')").is_visible()
     assert page.locator("button:has-text('Export CSV')").is_visible()
 
-    history_items.first.locator("button:has-text('Remove')").click()
-    assert history_items.count() == 1
+    history_rows.first.locator("button[aria-label^='Remove ']").click()
+    assert history_rows.count() == 1
     page.reload(wait_until="networkidle")
-    assert page.locator(".history-list .history-item").count() == 1
+    assert page.locator("table[aria-label='Local link history'] tbody tr").count() == 1
 
     page.click("button:has-text('Clear all')")
     page.click("button:has-text('Confirm clear')")
-    assert page.locator(".history-list .history-item").count() == 0
+    assert page.locator("table[aria-label='Local link history'] tbody tr").count() == 0
 
     # Privacy toggle (Switch role) disables saving
     page.click("#history-enabled-toggle")
     assert page.locator("#history-enabled-toggle").get_attribute("aria-checked") == "false"
     page.fill("#url", "https://example.com/no-history")
+    ensure_link_options_open(page)
     page.fill("#custom-alias", "")
     page.select_option("#expiry", "")
     with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as nohist_resp:
         page.click("button.submit-btn")
     assert nohist_resp.value.status == 201
-    assert page.locator(".history-list .history-item").count() == 0
+    assert page.locator("table[aria-label='Local link history'] tbody tr").count() == 0
     page.click("#history-enabled-toggle")
     assert page.locator("#history-enabled-toggle").get_attribute("aria-checked") == "true"
 
@@ -271,7 +286,7 @@ console.log(out ? out.data : '');
         )
         assert not violations, (label, violations)
 
-    page.select_option("#guest-theme-select", "light")
+    select_theme(page, "guest-theme-control", "light")
     assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "light"
     run_browser_axe(page, "landing-light")
     if after_dir:
@@ -279,13 +294,13 @@ console.log(out ? out.data : '');
         page.evaluate("window.scrollTo(0, 0)")
         page.screenshot(path=os.path.join(after_dir, "01_landing_light_desktop.png"), full_page=True)
 
-    page.select_option("#guest-theme-select", "dark")
+    select_theme(page, "guest-theme-control", "dark")
     page.reload(wait_until="networkidle")
     assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") == "dark"
     run_browser_axe(page, "landing-dark")
     if after_dir:
         page.screenshot(path=os.path.join(after_dir, "02_landing_dark_desktop.png"), full_page=True)
-    page.select_option("#guest-theme-select", "system")
+    select_theme(page, "guest-theme-control", "system")
 
     # Phase 5 E2E: Account A registration, session restore, owned link CRUD, cross-account isolation, password change & logout
     acct_a_email = f"pw.a.{uuid.uuid4().hex[:6]}@example.com"
@@ -311,16 +326,17 @@ console.log(out ? out.data : '');
     # Create owned link with custom alias + title inside dashboard
     page.click("button:has-text('New Link')")
     page.fill("#url", "https://example.com/pw-owned-v1")
+    ensure_link_options_open(page)
     page.fill("#link-title", "PW Owned Title")
     page.fill("#custom-alias", owned_alias)
     with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as own_create:
         page.click("button.submit-btn")
     assert own_create.value.status == 201
-    page.wait_for_selector(f"text={ISOLATED_URL}/{owned_alias}")
+    page.wait_for_selector(f"text=/{owned_alias}")
 
     # Edit destination & expiration via Edit Dialog -> verify redirect immediately serves updated destination
     item_row = page.locator("table[aria-label='Owned short links'] tbody tr", has_text=owned_alias)
-    item_row.locator("button:has-text('Edit')").click()
+    item_row.locator("button[aria-label='Edit']").click()
     edit_dlg = page.locator("[role='dialog']")
     edit_dlg.locator(f"#edit-url-{owned_alias}").fill("https://example.com/pw-owned-v2")
     edit_dlg.locator(f"#edit-expiry-{owned_alias}").select_option("60")
@@ -330,11 +346,11 @@ console.log(out ? out.data : '');
     assert r_v2.status == 302 and r_v2.headers.get("location") == "https://example.com/pw-owned-v2"
 
     # Deactivate -> redirect 404 -> Reactivate -> redirect 302
-    item_row.locator("button:has-text('Deactivate')").click()
+    item_row.locator("button[aria-label='Deactivate']").click()
     item_row.locator("span.badge-deactivated").wait_for()
     assert ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0).status == 404
 
-    item_row.locator("button:has-text('Reactivate')").click()
+    item_row.locator("button[aria-label='Reactivate']").click()
     item_row.locator("span.badge-permanent").first.wait_for()
     r_react = ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0)
     assert r_react.status == 302 and r_react.headers.get("location") == "https://example.com/pw-owned-v2"
@@ -350,7 +366,7 @@ console.log(out ? out.data : '');
     )
     assert r_ref.status == 302
 
-    item_row.locator("button:has-text('Analytics')").click()
+    item_row.locator("button[aria-label='Analytics']").click()
     page.wait_for_selector("#analytics-heading")
     deadline = time.monotonic() + 12.0
     total_txt = "0"
@@ -428,12 +444,12 @@ console.log(out ? out.data : '');
     run_browser_axe(page, "dashboard-light")
     if after_dir:
         page.screenshot(path=os.path.join(after_dir, "05_dashboard_light_desktop.png"), full_page=True)
-        page.select_option("#workspace-theme-select", "dark")
+        select_theme(page, "workspace-theme-control", "dark")
         page.wait_for_timeout(100)
         page.screenshot(path=os.path.join(after_dir, "06_dashboard_dark_desktop.png"), full_page=True)
-        page.select_option("#workspace-theme-select", "light")
+        select_theme(page, "workspace-theme-control", "light")
 
-    # Mobile (<768px) switches seamlessly to compact card list (ul[aria-label='Owned short links'] li)
+    # Tablet/Mobile (<1024px) switches seamlessly to compact card list (ul[aria-label='Owned short links'] li)
     page.set_viewport_size({"width": 375, "height": 812})
     page.wait_for_selector("ul[aria-label='Owned short links'] li")
     if after_dir:
@@ -486,7 +502,7 @@ console.log(out ? out.data : '');
     ctx_b.close()
 
     # Delete owned link via ConfirmationDialog and verify deleted alias cannot be reclaimed (409)
-    item_row.locator("button:has-text('Delete')").click()
+    item_row.locator("button[aria-label='Delete']").click()
     page.locator("[role='dialog'] button:has-text('Confirm delete')").click()
     item_row.wait_for(state="detached")
     assert ctx.request.get(f"{ISOLATED_URL}/{owned_alias}", max_redirects=0).status == 404
@@ -494,10 +510,11 @@ console.log(out ? out.data : '');
     # Check browser-local history on `/` stayed empty/separate (paused -> empty)
     page.click("nav a:has-text('Shorten')")
     page.wait_for_selector("#url")
-    assert page.locator(".history-list .history-item").count() == 0
+    assert page.locator("table[aria-label='Local link history'] tbody tr").count() == 0
 
     # Verify duplicate alias reclamation returns 409 conflict banner
     page.fill("#url", "https://example.com/reclaim-test")
+    ensure_link_options_open(page)
     page.fill("#custom-alias", owned_alias)
     with page.expect_response(lambda r: "/api/v1/shorten" in r.url) as reclaim_resp:
         page.click("button.submit-btn")
@@ -537,7 +554,7 @@ console.log(out ? out.data : '');
 
     # Logout invalidates session
     page.click("nav button:has-text('Log out')")
-    page.wait_for_selector("h1:has-text('URL Shortener')")
+    page.wait_for_selector("h1:has-text('Shorten. Share. Track.')")
     page.goto(f"{ISOLATED_URL}/login", wait_until="networkidle")
     run_browser_axe(page, "login-desktop")
     if after_dir:

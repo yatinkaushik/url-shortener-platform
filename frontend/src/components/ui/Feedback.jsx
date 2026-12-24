@@ -74,7 +74,11 @@ export function Skeleton({ variant = "row", className = "", label }) {
 export function EmptyState({ icon: Icon, title, description, action }) {
   return (
     <div className="ui-empty-state">
-      {Icon && <Icon size={26} className="ui-empty-icon" aria-hidden="true" />}
+      {Icon && (
+        <span className="ui-empty-icon-wrap" aria-hidden="true">
+          <Icon size={18} className="ui-empty-icon" />
+        </span>
+      )}
       <h2 className="ui-empty-title">{title}</h2>
       {description && <p className="ui-empty-desc">{description}</p>}
       {action}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Database,
+  Info,
   KeyRound,
   LogOut,
   Monitor,
@@ -183,11 +184,14 @@ export function AccountPage({ onNavigate, onNotify }) {
         }
       />
 
-      <Alert variant="info">
-        Auth mode: <strong>{authMode}</strong> · Member since:{" "}
-        {user?.created_at ? formatExpirationDateTime(user.created_at) : "Active"}. Email changes,
-        2FA, and password recovery remain disabled until outbound email delivery is configured.
-      </Alert>
+      <p className="ui-notice-subtle" role="note">
+        <Info size={13} aria-hidden="true" />
+        <span>
+          Mode: <strong>{authMode}</strong> · Member since{" "}
+          {user?.created_at ? formatExpirationDateTime(user.created_at) : "Active"}. Email changes,
+          2FA, and password recovery require outbound email delivery.
+        </span>
+      </p>
 
       <div className="two-col-grid">
         <Card>
@@ -252,14 +256,20 @@ export function AccountPage({ onNavigate, onNotify }) {
           </form>
         </Card>
 
-        <Card>
-          <h2 className="section-title">
-            <Monitor size={17} aria-hidden="true" />
-            <span>Active Sessions ({sessions.length})</span>
-          </h2>
-          {sessionError && <Alert variant="error">{sessionError}</Alert>}
+        <Card className="breakdown-card">
+          <div className="breakdown-card-header">
+            <h2 className="section-title">
+              <Monitor size={15} className="text-muted-icon" aria-hidden="true" />
+              <span>Active Sessions ({sessions.length})</span>
+            </h2>
+          </div>
+          {sessionError && (
+            <div className="breakdown-card-body">
+              <Alert variant="error">{sessionError}</Alert>
+            </div>
+          )}
           {sessionsLoading ? (
-            <div className="page-loading-stack">
+            <div className="page-loading-stack breakdown-card-body">
               <Skeleton variant="row" />
               <Skeleton variant="row" />
             </div>
@@ -270,12 +280,12 @@ export function AccountPage({ onNavigate, onNotify }) {
               description="Refresh the page or sign in again to inspect current session details."
             />
           ) : (
-            <ul className="history-list">
+            <ul className="breakdown-list">
               {sessions.map((sess) => (
-                <li key={sess.id} className="history-item">
+                <li key={sess.id} className="breakdown-item">
                   <div className="history-item-top">
                     <span className="session-id">
-                      Session {sess.id.slice(0, 8)}…{" "}
+                      {sess.id.slice(0, 8)}…{" "}
                       {sess.is_current && <Badge tone="active">Current</Badge>}
                     </span>
                     <Button
@@ -284,13 +294,13 @@ export function AccountPage({ onNavigate, onNotify }) {
                       disabled={revokingId === sess.id}
                       onClick={() => setConfirmRevokeSess(sess)}
                     >
-                      <Trash2 size={14} aria-hidden="true" />
+                      <Trash2 size={13} aria-hidden="true" />
                       <span>{revokingId === sess.id ? "Revoking..." : "Revoke"}</span>
                     </Button>
                   </div>
-                  <div className="history-dest">
-                    {sess.user_agent || "Browser session"} · Last seen:{" "}
-                    {formatExpirationDateTime(sess.last_seen_at)} · Expires:{" "}
+                  <div className="ui-hint">
+                    {sess.user_agent || "Browser session"} · Last seen{" "}
+                    {formatExpirationDateTime(sess.last_seen_at)} · Exp{" "}
                     {formatExpirationDateTime(sess.idle_expires_at)}
                   </div>
                 </li>

@@ -17,7 +17,7 @@ import {
 } from "../api/urlShortenerApi";
 import { useAuth } from "../context/authState";
 import { triggerTextDownload } from "../utils/exportHistory";
-import { formatClicksCount, formatExpirationDateTime } from "../utils/validation";
+import { formatClicksCount, formatUtcBucketLabel } from "../utils/validation";
 import AnalyticsTrendChart from "./AnalyticsTrendChart";
 import {
   Alert,
@@ -25,6 +25,7 @@ import {
   Button,
   Card,
   Checkbox,
+  DataTable,
   EmptyState,
   PageHeader,
   Skeleton,
@@ -62,29 +63,36 @@ function computePresetDates(presetId) {
 
 function BreakdownCard({ title, items }) {
   const maxVal = items.length ? Math.max(...items.map((x) => x.clicks), 1) : 1;
+  const totalVal = items.reduce((acc, x) => acc + x.clicks, 0) || 1;
   return (
-    <Card>
-      <h2 className="section-title">{title}</h2>
+    <Card className="breakdown-card">
+      <div className="breakdown-card-header">
+        <h2 className="section-title">{title}</h2>
+        {items.length > 0 && <span className="breakdown-meta">Share</span>}
+      </div>
       {items.length === 0 ? (
-        <p className="ui-hint">No data in this range.</p>
+        <p className="breakdown-empty">No data in this range.</p>
       ) : (
         <ul className="breakdown-list">
-          {items.map((item) => (
-            <li key={item.name} className="breakdown-item">
-              <div className="breakdown-label-row">
-                <span className="breakdown-name">{item.name}</span>
-                <span className="breakdown-meta">
-                  {formatClicksCount(item.clicks)} ({item.estimated_unique_visitors} est. unique)
-                </span>
-              </div>
-              <progress
-                className="breakdown-meter"
-                value={item.clicks}
-                max={maxVal}
-                aria-label={`${item.name}: ${formatClicksCount(item.clicks)}`}
-              />
-            </li>
-          ))}
+          {items.map((item) => {
+            const pct = Math.round((item.clicks / totalVal) * 100);
+            return (
+              <li key={item.name} className="breakdown-item">
+                <div className="breakdown-label-row">
+                  <span className="breakdown-name">{item.name}</span>
+                  <span className="breakdown-meta">
+                    {formatClicksCount(item.clicks)} · {pct}%
+                  </span>
+                </div>
+                <progress
+                  className="breakdown-meter"
+                  value={item.clicks}
+                  max={maxVal}
+                  aria-label={`${item.name}: ${formatClicksCount(item.clicks)}`}
+                />
+              </li>
+            );
+          })}
         </ul>
       )}
     </Card>
@@ -218,8 +226,8 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
       <PageHeader
         id="analytics-heading"
         icon={BarChart3}
-        title={shortCode ? `Analytics: /${shortCode}` : "Click Analytics Overview"}
-        description={`Processed asynchronously via Redis Streams (typical delay ~1–5s). Events are retained for ${data?.retention_days || 90} days; unique visitor estimates partition by UTC day.`}
+        title={shortCode ? `Analytics: /${shortCode}` : "Analytics"}
+        description={`Aggregated in UTC (~1–5s delay). Data retained for ${data?.retention_days || 90} days; unique counts are privacy-safe estimates.`}
         actions={
           <div className="export-actions">
             <Button
@@ -242,43 +250,43 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
         }
       />
 
-      <Card subtle className="analytics-controls-card mb-4">
-        <div className="analytics-controls">
-          <div className="date-preset-row" role="group" aria-label="Date range presets">
+      <div className="analytics-controls">
+        <div className="analytics-controls-wrap">
+          <div className="ui-segmented" role="group" aria-label="Date range presets">
             {PRESETS.map((p) => (
-              <Button
+              <button
                 key={p.id}
-                size="sm"
-                variant={preset === p.id ? "primary" : "default"}
-                className={preset === p.id ? "primary-action-btn" : ""}
+                type="button"
+                className={`ui-seg-btn ${preset === p.id ? "is-active primary-action-btn" : ""}`}
                 onClick={() => selectPreset(p.id)}
               >
                 {p.label}
-              </Button>
+              </button>
             ))}
-            <Button
-              size="sm"
-              variant={preset === "custom" ? "primary" : "default"}
-              className={preset === "custom" ? "primary-action-btn" : ""}
+            <button
+              type="button"
+              className={`ui-seg-btn ${preset === "custom" ? "is-active primary-action-btn" : ""}`}
               onClick={() => selectPreset("custom")}
             >
               Custom
-            </Button>
+            </button>
           </div>
-
-          <Checkbox
-            id="analytics-include-bots"
-            label="Include detected bots / prefetch"
-            checked={includeBots}
-            onChange={(e) => {
-              setLoading(true);
-              setIncludeBots(e.target.checked);
-            }}
-          />
         </div>
 
-        {preset === "custom" && (
-          <form className="custom-range-form mt-3" onSubmit={applyCustomRange}>
+        <Checkbox
+          id="analytics-include-bots"
+          label="Include detected bots / prefetch"
+          checked={includeBots}
+          onChange={(e) => {
+            setLoading(true);
+            setIncludeBots(e.target.checked);
+          }}
+        />
+      </div>
+
+      {preset === "custom" && (
+        <Card className="custom-range-card">
+          <form className="custom-range-form" onSubmit={applyCustomRange}>
             <div className="ui-field">
               <label htmlFor="analytics-start-date" className="ui-label">
                 Start Date (UTC)
@@ -305,18 +313,18 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
                 required
               />
             </div>
-            <Button type="submit" variant="primary" size="sm" className="primary-action-btn">
+            <Button type="submit" variant="primary" className="primary-action-btn">
               Apply Range
             </Button>
           </form>
-        )}
-      </Card>
+        </Card>
+      )}
 
       {error && <Alert variant="error">{error}</Alert>}
 
       {loading ? (
         <div className="page-loading-stack" aria-label="Loading analytics">
-          <div className="stats-grid">
+          <div className="kpi-strip kpi-strip-4">
             <Skeleton variant="card" />
             <Skeleton variant="card" />
             <Skeleton variant="card" />
@@ -355,35 +363,36 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
             </Card>
           )}
 
-          <div className="stats-grid">
+          <div className="kpi-strip kpi-strip-4">
             <StatCard
-              label="Total Redirects"
+              label="Total clicks"
               value={data.total_clicks}
               valueTestId="analytics-total-clicks"
-              hint={`${data.human_clicks} standard · ${data.bot_clicks} bot/prefetch`}
+              hint={`${data.human_clicks.toLocaleString()} standard · ${data.bot_clicks.toLocaleString()} bot`}
               icon={MousePointerClick}
             />
             <StatCard
-              label="Est. Unique Visitors"
+              label="Est. unique visitors"
               value={data.estimated_unique_visitors}
               valueTestId="analytics-unique-visitors"
               tone="active"
-              hint="Daily UTC-rotated HMAC upper bound"
+              tooltip="Estimated upper bound partitioned by UTC day using rotated HMAC digests. Raw visitor IPs are never stored."
+              hint="UTC daily estimate"
               icon={Users}
             />
             <StatCard
-              label="Daily Average"
+              label="Daily average"
               value={data.daily_average_clicks}
-              hint={includeBots ? "All redirects / day" : "Standard redirects / day"}
+              hint={includeBots ? "All clicks / day" : "Standard / day"}
               icon={CalendarClock}
             />
             <StatCard
-              label={`Peak ${data.granularity === "hour" ? "Hour" : "Day"}`}
+              label={`Peak ${data.granularity === "hour" ? "hour" : "day"}`}
               value={data.peak_bucket ? data.peak_bucket.clicks : 0}
               hint={
                 data.peak_bucket
-                  ? formatExpirationDateTime(data.peak_bucket.bucket_utc)
-                  : "No redirects yet"
+                  ? `${formatUtcBucketLabel(data.peak_bucket.bucket_utc, data.granularity)}${data.granularity === "day" ? " (UTC)" : ""}`
+                  : "No clicks yet"
               }
               icon={Bot}
             />
@@ -411,40 +420,49 @@ export default function AnalyticsView({ shortCode = null, onNavigate }) {
               </div>
 
               {!shortCode && data.top_links && (
-                <Card>
-                  <div className="history-header-row">
+                <div>
+                  <div className="history-header-row mb-2">
                     <h2 className="section-title">Top Performing Owned Links</h2>
                     {data.deleted_links_included && (
-                      <Badge tone="neutral">Deleted links included in account totals</Badge>
+                      <Badge tone="neutral">Deleted links included</Badge>
                     )}
                   </div>
                   {data.top_links.length === 0 ? (
-                    <p className="ui-hint">No link clicks in this period.</p>
+                    <Card>
+                      <p className="ui-hint">No link clicks in this period.</p>
+                    </Card>
                   ) : (
-                    <ul className="breakdown-list">
+                    <DataTable
+                      ariaLabel="Top performing owned links"
+                      caption="Top performing owned links by redirect count"
+                      columns={[
+                        { key: "code", label: "Short Link" },
+                        { key: "title", label: "Title" },
+                        { key: "clicks", label: "Redirects" },
+                        { key: "unique", label: "Est. Unique" },
+                      ]}
+                    >
                       {data.top_links.map((item) => (
-                        <li key={item.short_code} className="breakdown-item">
-                          <div className="breakdown-label-row">
-                            <div>
-                              <button
-                                type="button"
-                                className="link-inline-btn"
-                                onClick={() => onNavigate(`/analytics/${item.short_code}`)}
-                              >
-                                /{item.short_code}
-                              </button>
-                              {item.title && <span className="ui-hint"> · {item.title}</span>}
-                            </div>
-                            <span className="breakdown-meta">
-                              {formatClicksCount(item.clicks)} ({item.estimated_unique_visitors}{" "}
-                              est. unique)
-                            </span>
-                          </div>
-                        </li>
+                        <tr key={item.short_code}>
+                          <td>
+                            <button
+                              type="button"
+                              className="link-inline-btn"
+                              onClick={() => onNavigate(`/analytics/${item.short_code}`)}
+                            >
+                              /{item.short_code}
+                            </button>
+                          </td>
+                          <td>
+                            <span className="table-dest">{item.title || "—"}</span>
+                          </td>
+                          <td className="mono">{item.clicks.toLocaleString()}</td>
+                          <td className="mono">{item.estimated_unique_visitors.toLocaleString()}</td>
+                        </tr>
                       ))}
-                    </ul>
+                    </DataTable>
                   )}
-                </Card>
+                </div>
               )}
             </div>
           )}

@@ -110,7 +110,7 @@ describe("Click Analytics Dashboard", () => {
     });
 
     const { container } = render(<App />);
-    expect(await screen.findByRole("heading", { name: /Click Analytics Overview/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^Analytics$/i })).toBeInTheDocument();
     expect(await screen.findByTestId("analytics-total-clicks")).toHaveTextContent("15");
     expect(screen.getByTestId("analytics-unique-visitors")).toHaveTextContent("9");
     expect(screen.getByRole("img", { name: /Click trend bar chart/i })).toBeInTheDocument();

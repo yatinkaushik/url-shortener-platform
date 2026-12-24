@@ -74,7 +74,7 @@ function getLegacyStatusClass(status) {
 export default function DashboardPage({ mode = "overview", onNavigate, onNotify }) {
   const { authenticated, loading: authLoading, csrfToken, ensureCsrf, handleSessionExpired } =
     useAuth();
-  const isMobile = useMediaQuery("(max-width: 767px)");
+  const isMobile = useMediaQuery("(max-width: 1023px)");
 
   const [linksData, setLinksData] = useState({
     items: [],
@@ -148,8 +148,8 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
       { key: "link", label: "Short Link" },
       { key: "dest", label: "Destination" },
       { key: "status", label: "Status" },
-      { key: "dates", label: "Dates" },
-      { key: "actions", label: "Actions" },
+      { key: "dates", label: "Created / Expires" },
+      { key: "actions", label: "Actions", srOnly: true },
     ],
     []
   );
@@ -400,8 +400,12 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
       <PageHeader
         id="dashboard-heading"
         icon={isOverview ? LayoutDashboard : FolderKanban}
-        title={isOverview ? "My Links Dashboard" : "My Links"}
-        description="Account-owned links are stored privately in your account, separate from browser-local guest history. Deleting an owned link permanently disables redirects and keeps its alias reserved."
+        title="My Links"
+        description={
+          isOverview
+            ? "Manage and track your account links."
+            : "Search, edit, deactivate, or delete your account links."
+        }
         actions={
           <>
             {isOverview && (
@@ -424,8 +428,11 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
 
       {isOverview && (
         <>
-          <div className="stats-grid stats-grid-overview" aria-label="Owned link summary">
-            <StatCard label="Total Links" value={counts.total} icon={Link2} />
+          <div
+            className={`kpi-strip ${overviewAnalytics ? "kpi-strip-6" : "kpi-strip-overview-4"}`}
+            aria-label="Owned link summary"
+          >
+            <StatCard label="Total links" value={counts.total} icon={Link2} />
             <StatCard label="Active" value={counts.active} tone="active" icon={Activity} />
             <StatCard label="Expired" value={counts.expired} tone="danger" icon={Clock} />
             <StatCard
@@ -437,15 +444,15 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
             {overviewAnalytics && (
               <>
                 <StatCard
-                  label="7d Redirects"
+                  label="Clicks (7 days)"
                   value={overviewAnalytics.total_clicks}
-                  hint={`${overviewAnalytics.retention_days}d event retention (~1–5s ingest delay)`}
+                  tooltip={`Eligible redirects in the last 7 days. Events are retained for ${overviewAnalytics.retention_days} days (~1–5s processing delay).`}
                   icon={MousePointerClick}
                 />
                 <StatCard
-                  label="7d Est. Unique"
+                  label="Est. unique visitors (7 days)"
                   value={overviewAnalytics.estimated_unique_visitors}
-                  hint="Daily UTC-rotated HMAC upper bound"
+                  tooltip="Estimated upper bound using daily UTC-rotated HMAC visitor digests. Raw visitor IPs are never stored."
                   icon={Users}
                 />
               </>
@@ -468,10 +475,19 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
                 compact
               />
 
-              <Card>
-                <h2 className="section-title">Top Performing Links (7d)</h2>
+              <Card className="breakdown-card">
+                <div className="breakdown-card-header">
+                  <h2 className="section-title">Top Links (7d)</h2>
+                  <button
+                    type="button"
+                    className="link-inline-btn"
+                    onClick={() => onNavigate("/analytics")}
+                  >
+                    View all
+                  </button>
+                </div>
                 {overviewAnalytics.top_links.length === 0 ? (
-                  <p className="ui-hint">No link clicks recorded yet in the selected period.</p>
+                  <p className="breakdown-empty">No link clicks recorded yet in the selected period.</p>
                 ) : (
                   <ul className="breakdown-list">
                     {overviewAnalytics.top_links.slice(0, 5).map((item) => (
@@ -485,8 +501,7 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
                             /{item.short_code}
                           </button>
                           <span className="breakdown-meta">
-                            {formatClicksCount(item.clicks)} ({item.estimated_unique_visitors} est.
-                            unique)
+                            {formatClicksCount(item.clicks)} ({item.estimated_unique_visitors} est.)
                           </span>
                         </div>
                         {item.title && <div className="ui-hint">{item.title}</div>}
@@ -503,7 +518,12 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
       {showCreateForm && (
         <Card className="mb-4">
           <h2 className="section-title mb-4">Create Account Link</h2>
-          <ShortenForm loading={creating} showTitle={true} onShorten={handleCreateOwned} />
+          <ShortenForm
+            loading={creating}
+            showTitle={true}
+            defaultOptionsOpen={true}
+            onShorten={handleCreateOwned}
+          />
         </Card>
       )}
 
@@ -596,7 +616,15 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
                 <div className="history-item-top">
                   <div>
                     {item.title && <div className="link-item-title">{item.title}</div>}
-                    <div className="history-short-url">{item.short_url}</div>
+                    <a
+                      href={item.short_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="history-short-url"
+                      title={item.short_url}
+                    >
+                      /{item.short_code}
+                    </a>
                   </div>
                   <Badge
                     tone={getStatusBadgeTone(item.status)}
@@ -678,15 +706,22 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
             return (
               <tr key={item.short_code}>
                 <td>
-                  {item.title && <div className="link-item-title">{item.title}</div>}
-                  <a
-                    href={item.short_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="table-short-url"
-                  >
-                    {item.short_url}
-                  </a>
+                  <div className="link-cell">
+                    {item.title && (
+                      <div className="link-item-title" title={item.title}>
+                        {item.title}
+                      </div>
+                    )}
+                    <a
+                      href={item.short_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="table-short-url"
+                      title={item.short_url}
+                    >
+                      /{item.short_code}
+                    </a>
+                  </div>
                 </td>
                 <td>
                   <span className="table-dest" title={item.original_url}>
@@ -702,61 +737,79 @@ export default function DashboardPage({ mode = "overview", onNavigate, onNotify 
                   </Badge>
                 </td>
                 <td>
-                  <div className="ui-hint">Created: {formatExpirationDateTime(item.created_at)}</div>
-                  <div className="ui-hint">
+                  <div className="table-date">{formatExpirationDateTime(item.created_at)}</div>
+                  <div className="table-date">
                     {item.expires_at
-                      ? `Expires: ${formatExpirationDateTime(item.expires_at)}`
+                      ? `Exp ${formatExpirationDateTime(item.expires_at)}`
                       : "Permanent"}
                   </div>
                 </td>
                 <td>
                   <div className="table-actions">
-                    <Button
-                      size="sm"
-                      copied={copiedCode === item.short_code}
+                    <button
+                      type="button"
+                      className={`ui-icon-btn ${copiedCode === item.short_code ? "ui-btn-copied" : ""}`}
+                      title={copiedCode === item.short_code ? "Copied" : "Copy"}
+                      aria-label={copiedCode === item.short_code ? "Copied" : "Copy"}
                       onClick={() => handleCopy(item)}
                     >
                       {copiedCode === item.short_code ? (
-                        <Check size={13} aria-hidden="true" />
+                        <Check size={14} aria-hidden="true" />
                       ) : (
-                        <Copy size={13} aria-hidden="true" />
+                        <Copy size={14} aria-hidden="true" />
                       )}
-                      <span>{copiedCode === item.short_code ? "Copied" : "Copy"}</span>
-                    </Button>
-                    <Button size="sm" onClick={() => setQrItem(item)}>
-                      <QrCode size={13} aria-hidden="true" />
-                      <span>QR</span>
-                    </Button>
-                    <Button size="sm" onClick={() => onNavigate(`/analytics/${item.short_code}`)}>
-                      <BarChart3 size={13} aria-hidden="true" />
-                      <span>Analytics</span>
-                    </Button>
-                    <Button size="sm" onClick={() => startEditing(item)}>
-                      <Edit3 size={13} aria-hidden="true" />
-                      <span>Edit</span>
-                    </Button>
-                    <Button size="sm" disabled={busy} onClick={() => handleToggleActive(item)}>
-                      {item.status === "deactivated" ? (
-                        <>
-                          <PlayCircle size={13} aria-hidden="true" />
-                          <span>Reactivate</span>
-                        </>
-                      ) : (
-                        <>
-                          <PauseCircle size={13} aria-hidden="true" />
-                          <span>Deactivate</span>
-                        </>
-                      )}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="danger"
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-icon-btn"
+                      title="QR"
+                      aria-label="QR"
+                      onClick={() => setQrItem(item)}
+                    >
+                      <QrCode size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-icon-btn"
+                      title="Analytics"
+                      aria-label="Analytics"
+                      onClick={() => onNavigate(`/analytics/${item.short_code}`)}
+                    >
+                      <BarChart3 size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-icon-btn"
+                      title="Edit"
+                      aria-label="Edit"
+                      onClick={() => startEditing(item)}
+                    >
+                      <Edit3 size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-icon-btn"
                       disabled={busy}
+                      title={item.status === "deactivated" ? "Reactivate" : "Deactivate"}
+                      aria-label={item.status === "deactivated" ? "Reactivate" : "Deactivate"}
+                      onClick={() => handleToggleActive(item)}
+                    >
+                      {item.status === "deactivated" ? (
+                        <PlayCircle size={14} aria-hidden="true" />
+                      ) : (
+                        <PauseCircle size={14} aria-hidden="true" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-icon-btn ui-icon-btn-danger"
+                      disabled={busy}
+                      title="Delete"
+                      aria-label="Delete"
                       onClick={() => setConfirmDeleteItem(item)}
                     >
-                      <Trash2 size={13} aria-hidden="true" />
-                      <span>Delete</span>
-                    </Button>
+                      <Trash2 size={14} aria-hidden="true" />
+                    </button>
                   </div>
                 </td>
               </tr>
