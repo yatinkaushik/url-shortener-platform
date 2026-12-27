@@ -67,7 +67,7 @@ services:
       - key: PROXY_TRUST_MODE
         value: render_edge
       - key: REQUIRE_EDGE_PROXY_SECRET
-        value: "false"
+        value: "true"
       - key: ALLOW_LOCAL_DESTINATION_URLS
         value: "false"
       - key: COOKIE_SECURE
@@ -77,7 +77,7 @@ services:
       - key: CORS_ALLOW_CREDENTIALS
         value: "false"
       - key: REGISTRATION_MODE
-        value: invite_only
+        value: open
       - key: LOG_FORMAT
         value: json
       - key: LOG_LEVEL
