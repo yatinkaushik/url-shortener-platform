@@ -153,18 +153,19 @@ Historical isolated measurements captured against a **10k-URL / 100k-click-event
 
 ## Testing & Verification
 
-Latest verified results after the Graphite & Indigo UI redesign merge (`main` [`ba43463`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/51622497118) and `deploy/free-cloud` [`93b7812`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/51622521519) — **6/6 jobs passed** on both branches):
+Latest verified results on the latest production commits (`main` [`f1ed3bc`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/52106005362) and `deploy/free-cloud` [`6059933`](https://github.com/yatinkaushik/url-shortener-platform/actions/runs/52106508859) — **6/6 jobs passed** on both branches):
 
 | Suite / Gate | Result |
 |---|---|
-| **Backend unit & integration tests** | Passed with `90%+` coverage gate in hosted CI (`ba43463` / `93b7812`) |
+| **Backend unit & integration tests** | Passed with `90%+` coverage gate in hosted CI (`f1ed3bc` / `6059933`) |
 | **Frontend lint (`oxlint`)** | `0 warnings, 0 errors` (37 files) |
 | **Frontend unit tests (`vitest`)** | `6 files / 29 passed` (`73.12%` local statement coverage; `axe-core` clean) |
 | **Frontend production build (`vite 8.4.4`)** | `dist/assets/index-PWyQUeVY.js` (`289.91 kB` / `89.13 kB` gzip) · `index-B-3w_swz.css` (`45.45 kB` / `7.79 kB` gzip) |
 | **Real-Chromium `axe-core` & responsive sweep** | `0` serious/critical violations across `16` route×theme pairs; `0` overflows across `320–1920px` guest routes and `375–1440px` dashboard/analytics views |
-| **Dependency & secret scans** | `pip-audit`: `0` vulnerabilities · `npm audit --omit=dev`: `0` vulnerabilities · Gitleaks full-history scan passed |
+| **Dependency & secret scans** | `pip-audit`: `0` vulnerabilities · `npm audit --omit=dev`: `0` vulnerabilities · Dependabot: `0` open alerts · GitHub secret scanning: `0` alerts · Gitleaks full-history scan passed |
 | **Observability & fresh install** | `22` Prometheus rules valid, clean export fresh install (`:18082`) & failure-injection suites passed in CI |
 | **Live production UI & guest checks** | Vercel (`index-PWyQUeVY.js`): `200`, strict CSP, `0` inline styles, `0` console/page errors, dark theme persisted, `320–1280px` zero overflow, `201` shorten, `jsQR`-decoded QR match, `302` redirect, `/ready` `6/6` healthy |
+| **Live security & auth checks** | Direct Render `/api/v1/auth/me` & `/api/v1/links` → `403` (`/live`, `/health`, `/ready` → `200`); Vercel `registration_mode: "open"`, register/login/logout/authenticated `/api/v1/links` → `201`/`200`; forged-header `/api/v1/shorten` → `[201, 409×9, 429]` (`Retry-After: 46`) |
 | **Real-backend authenticated UI check** | Verified on isolated Docker Compose (`:18080`, zero mock APIs): `9` real clicks processed via Redis Streams → `analytics-worker` → PostgreSQL, `My Links` dashboard, avatar menu, and `Analytics` breakdowns |
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local isolated test, benchmark, backup/restore, and CI workflows ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
